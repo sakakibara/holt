@@ -79,12 +79,8 @@ jobs:
           cat release-notes.md
 
       - name: install zig
-        shell: bash
-        run: |
-          url="https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
-          mkdir -p "$HOME/zig"
-          curl -fsSL "$url" | tar -xJ -C "$HOME/zig"
-          echo "$HOME/zig/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
+        uses: sakakibara/setup-zig@cb63e0acc2fef51d6e68bf32f79baf565c29be8f # v1.0.0
+        with: {version: "${{ env.ZIG_VERSION }}"}
 
       # Cross-compile and package each shipped target. The tarball holds the
       # bare `holt` binary at its root, which `holt upgrade` extracts as-is.
