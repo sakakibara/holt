@@ -108,10 +108,11 @@ every machine:
 Kept files belong to the repo, not a project: every project listing the repo,
 and every worktree of its clone, links the same copies. A kept directory is
 linked whole, so files created in it are kept too; a kept file is linked alone.
-Edits through a link land in the synced folder directly. holt lists each kept
-path in a block of the clone's `.git/info/exclude`, so git never sees the
-links. A link is holt's only when it points into `kept/` under the synced
-folder, or under one the store has lived at (each recorded in
+Edits through a link land in the synced folder directly; a path can instead
+be held as regular files that sync exchanges with the kept copy (see Copies).
+holt lists each kept path in a block of the clone's `.git/info/exclude`, so
+git never sees the links. A link is holt's only when it points into `kept/`
+under the synced folder, or under one the store has lived at (each recorded in
 `kept/.holt-roots/`); any other link, whatever its target's shape, is yours.
 Before holt replaces or removes anything, it copies it to an aside entry under
 `kept/.holt-aside/` and verifies the copy.
@@ -227,13 +228,55 @@ in the cloud folder by hand included. It refuses an entry `docs/` already has
 and a hub-root entry that is not kept, and `--purge` refuses a hub-root entry,
 which the kept store never holds.
 
+### Copies
+
+Some tools give a symlink different standing from a regular file: a tool may
+treat a settings file reached through a symlink as coming from the
+repository, and drop what it grants. For such a path, keep it as a copy:
+each working tree then holds regular files, and each `holt sync` exchanges
+changes between them and the kept copy.
+
+```
+holt keep --copy .claude/settings.local.json   # keep a new path as a copy, or turn its link into one
+holt keep --link .claude/settings.local.json   # turn the copy back into a link
+```
+
+The choice belongs to the clone: every working tree of it, on this machine,
+holds the path in that form. Without a choice, `[kept] form` in the config
+decides (`"link"` by default, or `"copy"`), and setting it to `"copy"` turns
+existing links into copies at the next sync. A machine that cannot create
+symlinks holds every kept path as a copy. Another machine can hold the same
+path as a link: the kept copy is the same either way.
+
+A copy differs from a link in three ways:
+
+- Changes cross only when `holt sync` runs. Until then, a change made on one
+  side is not on the other.
+- A file changed on both sides since the last sync is a conflict. sync moves
+  nothing and names the file, and `holt keep --take-local <path>` or `holt
+  keep --take-kept <path>` settles it. Whatever sync replaces or removes is
+  set aside first. When the kept copy changed after this working tree's own
+  last push, sync brings the change in and names the aside entry holding
+  what this copy held.
+- git can overwrite or remove a copy where it could not touch a link. A
+  checkout that brings a tracked file to the copy's path overwrites it, and
+  `git clean -X` removes it. Run `holt sync` before either, so the kept copy
+  holds every change.
+
+The kept store is the same in either form, so an older holt on another
+machine keeps working with a path this one holds as a copy. An older holt
+refuses a config that sets `[kept] form`, so upgrade every machine that
+reads the config before setting it.
+
 ### Other commands
 
 - `holt sync` links every clone's kept files in each of its working trees,
   keeps what the auto patterns name, prints one line per action and per path
   it could not settle (each with the command that settles it), counts the
   candidates (`N files not kept in M repos - run: holt keep --review --all`),
-  and exits 1 while a kept file is not linked. `--dry-run` writes nothing,
+  and exits 1 while a kept file is not linked or a copy is left unsettled.
+  For a path held as a copy (see Copies), it makes or restores the copy and
+  names each file it brings in, sends, or removes. `--dry-run` writes nothing,
   and names each path an auto pattern would keep (`would keep automatically:
   <path> (matches '<pattern>')`) apart from the files not kept.
 - A working tree the clone records that cannot be read is named with commands
@@ -257,25 +300,30 @@ which the kept store never holds.
   named with `<record>: <what git and holt see>; holt does not change it:
   resolve it with git (the record is <record>), then run again`.
 - `holt restore` links the kept files of the clones it restores and prints
-  `linked N kept files in M repos`. Bare, it covers every clone in the code
+  `linked N kept files in M repos`, then `copied N kept paths` when it made
+  copies. Bare, it covers every clone in the code
   tree, keeps what the auto patterns name, and names each repo with kept files
   but no clone here, with the `holt repo get` that brings it back or the `holt
   unkeep --repo` that gives it up.
 - `holt repo get`, `repo adopt`, `repo promote`, and `holt worktree` (create)
   link the repo's kept files; `adopt` and `promote` first move them to the new
   key.
-- `holt status` shows each repo's kept paths that are not linked, the paths an
-  auto pattern names that git does not ignore (naming the negated `.gitignore`
-  line that un-ignores one, which keeping it could not get past), how many
-  files are not kept, and, on lines of their own, how many the auto patterns
-  name (`N will be kept automatically by holt sync`) and how many purged paths
-  the next sync restores from aside (`N purged paths not restored yet`); `holt info` lists
-  each repo's kept paths and their state.
-- `holt doctor` checks `kept files linked`, `kept store valid`, and `tracked
-  kept path` (a kept path the upstream default branch tracks), scans `kept/`
-  for symlinks, and notes candidates, aside size, released paths whose kept
-  copy remains, and old keys a clone here shares history with. `doctor --fix`
-  repairs links only.
+- `holt status` shows each repo's kept paths held as links that are not
+  linked, the paths held as copies that sync has changes to exchange for or
+  cannot settle (`N copies not synced`), the paths an auto pattern names that
+  git does not ignore (naming the negated `.gitignore` line that un-ignores
+  one, which keeping it could not get past), how many files are not kept,
+  and, on lines of their own, how many the auto patterns name (`N will be
+  kept automatically by holt sync`) and how many purged paths the next sync
+  restores from aside (`N purged paths not restored yet`); `holt info` lists
+  each repo's kept paths and their state (`holt info --json` gives a path
+  held as a copy the state `copy`, or `copy_not_synced`).
+- `holt doctor` checks `kept files linked`, `kept copies in sync`, `kept
+  store valid`, and `tracked kept path` (a kept path the upstream default
+  branch tracks), scans `kept/` for symlinks, and notes candidates, aside
+  size, released paths whose kept copy remains, and old keys a clone here
+  shares history with. `doctor --fix` repairs links, makes or restores
+  copies, and never moves changes between a copy and the kept copy.
 - Until `kept/` exists, while a clone holds a file not kept, `status`, `sync`,
   and `restore` print `kept files are not set up - run: holt keep --review
   --all`; when the synced folder already holds projects, where another
@@ -728,7 +776,8 @@ when another did, instead of naming `--retire-machine` again.
 - A process working inside the clone can write after the deleters read it
   again, until the delete ends, and a push elsewhere after the last query is
   not seen.
-- On Windows, links need Developer Mode.
+- On Windows, links need Developer Mode. Without it, holt holds every kept
+  path as a copy (see Copies).
 
 ## Install
 
@@ -823,6 +872,13 @@ hub_root  = "~/Projects"
 
 [backends.dropbox]
 synced_root = "~/Dropbox/workspace"
+```
+
+A `[kept]` table sets how kept paths are held in working trees (see Copies):
+
+```toml
+[kept]
+form = "copy"   # or "link", the default
 ```
 
 A backend name is free-form: any string works as long as a matching
@@ -981,14 +1037,16 @@ $ holt list --json
 [{"org":"acme","name":"widget","hub_path":"/Users/me/Projects/acme/widget","content_path":"/Users/me/Dropbox/workspace/projects/acme/widget","repos":["widget-repo"]}]
 
 $ holt status --json
-[{"project":"acme/widget","repos":[{"name":"widget-repo","state":"clean","branch":"main","not_linked":[],"not_restored":[],"not_kept":0,"will_keep":0,"nested":0,"unlisted":0}],"local_only":[],"unjudged":[]}]
+[{"project":"acme/widget","repos":[{"name":"widget-repo","state":"clean","branch":"main","not_linked":[],"not_restored":[],"not_kept":0,"will_keep":0,"nested":0,"unlisted":0,"copies_not_synced":[]}],"local_only":[],"unjudged":[]}]
 ```
 
 `state` is one of `clean`, `dirty`, `unpushed`, `no-upstream`, `missing`, or
 `unreadable`; kept files never change it. `not_linked` lists the repo's kept
-paths that are not linked (not tracked, and not holt's link to an existing
-kept copy), but for the purged paths the next `holt sync` restores from
-aside, which `not_restored` lists instead; `not_kept` counts its files that
+paths held as links that are not linked (not tracked, and not holt's link to
+an existing kept copy), but for the purged paths the next `holt sync`
+restores from aside, which `not_restored` lists instead;
+`copies_not_synced` lists the kept paths held as copies that the next `holt
+sync` exchanges changes for or cannot settle; `not_kept` counts its files that
 may exist only on this machine, `will_keep` the files an auto pattern names,
 which the next `holt sync` keeps, `nested` the nested repositories git's
 listing shows, and `unlisted` the working trees and submodules git could not

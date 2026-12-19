@@ -70,6 +70,9 @@ pub const Report = struct {
     old_root: ?[]const u8 = null,
 
     unlinked: []const Place = &.{},
+    /// Kept paths held as copies that are not in step with the kept copy,
+    /// or that holt cannot settle (`failsCopy`).
+    copies: []const Place = &.{},
     stops: []const Stopped = &.{},
     /// Working trees with no key, which hold no kept files: information.
     keyless: []const Stopped = &.{},
@@ -121,20 +124,34 @@ pub const Report = struct {
         return r.tracked_upstream.len == 0;
     }
 
+    pub fn copiesOk(r: Report) bool {
+        return r.copies.len == 0;
+    }
+
     pub fn ok(r: Report) bool {
-        return r.linkedOk() and r.storeOk() and r.trackedOk();
+        return r.linkedOk() and r.copiesOk() and r.storeOk() and r.trackedOk();
     }
 };
 
 /// Whether a planned or reported item leaves the path unsettled or not
 /// yet linked: the unsettled states, the link-only actions `sync` (or
-/// `doctor --fix`) would take, and a parent in the way of the link.
+/// `doctor --fix`) would take, and a parent in the way of the link. A path
+/// held as a copy is judged by `failsCopy` instead.
 fn failsLinked(i: reconcile.Item) bool {
+    if (i.copy) return false;
     if (i.unsettled) return true;
     return switch (i.outcome) {
         .linked, .retargeted, .relinked, .dangling_removed, .keep_abandoned, .purged_link_removed, .purged_restored, .tracked_link_removed, .mismatch_link_removed, .parent_not_dir => true,
         else => false,
     };
+}
+
+/// Whether a planned or reported item of a path held as a copy leaves it
+/// out of step with the kept copy: anything `sync` would exchange or
+/// report, but a path outside the sparse checkout or a link left inside it.
+fn failsCopy(i: reconcile.Item) bool {
+    if (!i.copy) return false;
+    return i.unsettled or (i.outcome != .ok and i.outcome != .outside_sparse and i.outcome != .copy_member_skipped);
 }
 
 /// Outcomes at which holt's own link is in the working tree.
@@ -148,6 +165,7 @@ fn atHoltLink(o: reconcile.Outcome) bool {
 const Builder = struct {
     a: std.mem.Allocator,
     unlinked: std.ArrayList(Place) = .empty,
+    copies: std.ArrayList(Place) = .empty,
     /// Each place in `unlinked`, by working tree and path: its index, and
     /// whether the working tree's own reconcile reported it.
     seen: std.StringHashMapUnmanaged(struct { at: usize, own: bool }) = .empty,
@@ -198,6 +216,7 @@ const Builder = struct {
             else => try b.stops.append(b.a, .{ .tree = tree, .key = rep.key orelse rep.resolved, .stop = rep.stop }),
         }
         for (rep.items) |i| {
+            if (failsCopy(i) and i.worktree == null) try b.copies.append(b.a, .{ .tree = tree, .key = rep.key, .item = i });
             if (!failsLinked(i)) continue;
             const own = i.worktree == null;
             const place: Place = .{ .tree = tree, .key = rep.key, .item = i };
@@ -292,6 +311,7 @@ pub fn run(alloc: std.mem.Allocator, ws: *const workspace.Workspace, projects: [
             b.stops = kept_stops;
         }
         report.unlinked = b.unlinked.items;
+        report.copies = b.copies.items;
         report.stops = b.stops.items;
         report.keyless = b.keyless.items;
         report.failures = b.failures.items;
@@ -358,6 +378,7 @@ pub fn run(alloc: std.mem.Allocator, ws: *const workspace.Workspace, projects: [
 
     try b.dropTrackedLinks();
     report.unlinked = b.unlinked.items;
+    report.copies = b.copies.items;
     report.stops = b.stops.items;
     report.keyless = b.keyless.items;
     report.local_mismatch = b.local_mismatch.items;

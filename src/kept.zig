@@ -22,6 +22,10 @@ pub const patterns = @import("kept/patterns.zig");
 pub const candidates = @import("kept/candidates.zig");
 pub const ops = @import("kept/ops.zig");
 pub const rekey = @import("kept/rekey.zig");
+pub const forms = @import("kept/forms.zig");
+pub const base = @import("kept/base.zig");
+pub const copy = @import("kept/copy.zig");
+pub const copied = @import("kept/copied.zig");
 
 pub const Ctx = ctx_mod.Ctx;
 pub const lockKey = ctx_mod.lockKey;
@@ -51,6 +55,10 @@ test {
     _ = candidates;
     _ = ops;
     _ = rekey;
+    _ = forms;
+    _ = base;
+    _ = copy;
+    _ = copied;
     _ = @import("kept/harness.zig");
     _ = ctx_mod;
     _ = @import("kept/scenarios.zig");

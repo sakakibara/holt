@@ -76,7 +76,7 @@ fn run(ctx: *app.Ctx, a: cli.Args(Spec)) anyerror!u8 {
         if (exists and !readable) continue;
         for (try kept_hooks.keptPaths(ctx, clone_path, rel, exists)) |k| {
             try ctx.out.print("    kept: {s} ({s}) [", .{ k.rel, k.kind });
-            const good = std.mem.eql(u8, k.state, "linked");
+            const good = std.mem.eql(u8, k.state, "linked") or std.mem.eql(u8, k.state, "copy");
             try ui.color(ctx.context.?.color, ctx.out, if (good) color_green else color_red, try std.mem.replaceOwned(u8, alloc, k.state, "_", " "));
             try ctx.out.writeAll("]\n");
         }
