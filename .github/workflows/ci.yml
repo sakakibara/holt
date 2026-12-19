@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ZIG_VERSION: "0.17.0"
+  ZIG_VERSION: "0.17.1"
 
 jobs:
   # Proves the run tests the PR head's own tree: a PR behind its base fails here.
@@ -57,6 +57,14 @@ jobs:
 
       - name: format check
         run: zig fmt --check build.zig src bench
+
+      - name: readme names the release toolchain
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          zig=$(sed -n 's/^  ZIG_VERSION: "\(.*\)"$/\1/p' .github/workflows/release.yml)
+          [ -n "$zig" ] && grep -qF "release binaries are built with Zig $zig." README.md ||
+            { echo "README.md must say release binaries are built with Zig $zig, as release.yml does"; exit 1; }
 
       - name: zig build test
         run: zig build test --summary all
@@ -175,9 +183,30 @@ jobs:
           if ($errors) { $errors | ForEach-Object { Write-Error $_ }; exit 1 }
           Write-Host 'install.ps1 parses cleanly'
 
+  # The oldest Zig the build.zig.zon minimum declares.
+  test-min-zig:
+    name: test (minimum zig)
+    needs: [gate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions: {contents: read}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: min
+        shell: bash
+        run: |
+          zig=$(sed -n 's/^[[:space:]]*\.minimum_zig_version = "\(.*\)",/\1/p' build.zig.zon)
+          [[ $zig =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "no minimum_zig_version in build.zig.zon"; exit 1; }
+          echo "zig=$zig" >> "$GITHUB_OUTPUT"
+      - name: install zig
+        uses: sakakibara/setup-zig@cb63e0acc2fef51d6e68bf32f79baf565c29be8f # v1.0.0
+        with: {version: "${{ steps.min.outputs.zig }}"}
+      - name: zig build test
+        run: zig build test --summary all
+
   ci-ok:
     if: always()
-    needs: [gate, test, cross-compile, test-windows, test-git-min, install-script]
+    needs: [gate, test, cross-compile, test-windows, test-git-min, install-script, test-min-zig]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {actions: read}
