@@ -45,6 +45,7 @@ pub fn ctxFor(alloc: std.mem.Allocator, ws: *const workspace.Workspace) !kept.Ct
         .layout = .{ .synced_root = ws.cfg.synced_root },
         .code_root = ws.cfg.code_root,
         .machine_id = try kept.machine.load(alloc, ws.env),
+        .kept_form = ws.cfg.kept_form,
     };
 }
 
@@ -60,6 +61,7 @@ pub fn reportCtx(alloc: std.mem.Allocator, ws: *const workspace.Workspace, scrat
         .layout = .{ .synced_root = ws.cfg.synced_root },
         .code_root = ws.cfg.code_root,
         .machine_id = recorded orelse try alloc.dupe(u8, &kept.content.randomSuffix()),
+        .kept_form = ws.cfg.kept_form,
         .scratch = scratch,
     };
 }
@@ -156,12 +158,13 @@ pub fn hubLoose(alloc: std.mem.Allocator, hub_path: []const u8, matcher: ?kept.C
 /// `stop` why reconcile could not judge it, when it stopped.
 pub const NotLinked = struct { rel: []const u8, item: ?reconcile.Item, stop: reconcile.Stop = .none };
 
-/// The kept paths of the working tree `c` that are not linked
-/// (`NotLinked`), in path order, leaving out what reconcile reports as
-/// information only: a path outside the sparse checkout. Only the store's
-/// facts and one `lstat` per kept path are read unless some path is not
-/// linked; then git is asked what it tracks, and reconcile plans (writing
-/// nothing of the clone's) to say what settles each.
+/// The kept paths of the working tree `c` that are not linked, or held as
+/// copies that are not in step with the kept copy (`NotLinked`), in path
+/// order, leaving out what reconcile reports as information only: a path
+/// outside the sparse checkout. Only the store's facts and one `lstat` per
+/// kept path are read unless some path is not linked or is held as a copy;
+/// then git is asked what it tracks, and reconcile plans (writing nothing
+/// of the clone's) to say what settles each.
 pub fn notLinked(ctx: kept.Ctx, index: *const store.KeyIndex, c: kept.clone.Clone) ![]const NotLinked {
     const a = ctx.alloc;
     const own = c.key orelse return &.{};
@@ -175,6 +178,7 @@ pub fn notLinked(ctx: kept.Ctx, index: *const store.KeyIndex, c: kept.clone.Clon
     const ks = try store.loadKeyState(a, ctx.layout, rk);
     var loose: std.ArrayList([]const u8) = .empty;
     const roots = try store.syncedRoots(a, ctx.layout);
+    const choices = try kept.forms.read(a, c.common_dir);
     for (try ks.keptSet(a)) |rel| {
         if (kept.paths.keepable(rel) != null) {
             try loose.append(a, rel);
@@ -182,7 +186,8 @@ pub fn notLinked(ctx: kept.Ctx, index: *const store.KeyIndex, c: kept.clone.Clon
         }
         const want = try ctx.layout.copyPath(a, rk, rel);
         const side = try kept.link.classify(a, try fsutil.joinSlashy(a, c.worktree, rel), want, &.{ rk, own }, roots, rel);
-        if (side == .right and try kept.content.entryAt(want) != .absent) continue;
+        const as_link = (choices.of(rel) orelse ctx.kept_form) == .link;
+        if (as_link and side == .right and try kept.content.entryAt(want) != .absent) continue;
         try loose.append(a, rel);
     }
     for (ks.released) |rel| {
@@ -223,7 +228,7 @@ pub fn notLinked(ctx: kept.Ctx, index: *const store.KeyIndex, c: kept.clone.Clon
             if (got.item == null or (got.item.?.state == null and i.state != null)) got.item = i;
         }
         if (got.item) |i| switch (i.outcome) {
-            .outside_sparse, .ok, .tracked => continue,
+            .outside_sparse, .ok, .tracked, .copy_member_skipped => continue,
             else => {},
         };
         try shown.append(a, got);

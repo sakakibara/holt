@@ -5,6 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const Env = @import("env").Env;
+const Form = @import("../config.zig").KeptForm;
 const projectlock = @import("../projectlock.zig");
 const fsutil = @import("../fsutil.zig");
 const store = @import("store.zig");
@@ -19,6 +20,9 @@ pub const Ctx = struct {
     layout: store.Layout,
     code_root: []const u8,
     machine_id: []const u8,
+    /// `[kept] form`: how a kept path with no per-path choice is held in a
+    /// working tree (`forms.resolve`).
+    kept_form: Form,
     /// Set for a command that only reports (`doctor`, `status`): the files
     /// a run hands git, and the matcher's scratch repository while holt's
     /// own is absent, go in this run's directory, so nothing is written in
@@ -300,7 +304,7 @@ fn testCtx(f: *Fixture, tmp: []const u8) !Ctx {
     try map.put("HOME", f.root);
     try map.put("USERPROFILE", f.root);
     try map.put("XDG_STATE_HOME", try f.path("state"));
-    return .{ .alloc = a, .env = .{ .map = map }, .layout = .{ .synced_root = f.root }, .code_root = f.root, .machine_id = "0123456789abcdef" };
+    return .{ .alloc = a, .env = .{ .map = map }, .layout = .{ .synced_root = f.root }, .code_root = f.root, .machine_id = "0123456789abcdef", .kept_form = .link };
 }
 
 test "lockKeys: takes the lower key first in either argument order, and one lock for equal keys" {

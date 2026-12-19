@@ -438,7 +438,7 @@ fn testCtx(f: *Fixture) !Ctx {
     try map.put("HOME", f.root);
     try map.put("USERPROFILE", f.root);
     try map.put("XDG_STATE_HOME", try f.path("state"));
-    return .{ .alloc = a, .env = .{ .map = map }, .layout = .{ .synced_root = try f.path("synced") }, .code_root = try f.path("code"), .machine_id = "0123456789abcdef" };
+    return .{ .alloc = a, .env = .{ .map = map }, .layout = .{ .synced_root = try f.path("synced") }, .code_root = try f.path("code"), .machine_id = "0123456789abcdef", .kept_form = .link };
 }
 
 test "seed texts: headed by holt's comment, one pattern per line, exactly the seed" {

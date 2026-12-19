@@ -189,6 +189,7 @@ pub const World = struct {
                     .layout = .{ .synced_root = synced },
                     .code_root = code,
                     .machine_id = machine_ids[i],
+                    .kept_form = .link,
                 },
             };
         }

@@ -33,6 +33,8 @@ const Spec = struct {
     retire_machine: cli.Flag(.{ .help = "record the machine <machine-id> (default: this one) as retired, so its records so far no longer block keep, --take-local, or unkeep" }),
     unretire_machine: cli.Flag(.{ .help = "remove the retirement of the machine <machine-id> (default: this one), so its records block again" }),
     from: cli.Opt([]const u8, .{ .value_name = "old key", .complete = app.cat(.kept_key), .help = "copy the kept files of a key a renamed or transferred repo left behind into the clone at <path> (default: the working directory's)" }),
+    copy: cli.Flag(.{ .help = "hold each <path> kept in a clone (not a hub-root entry) as regular files that sync exchanges with the kept copy, turning a link into such a copy" }),
+    link: cli.Flag(.{ .help = "hold each <path> kept in a clone (not a hub-root entry) as a link to the kept copy, turning a copy back into a link" }),
     yes: cli.Flag(.{ .short = 'y', .help = "answer yes: keep more than 10 MiB, create the kept store, remove aside entries" }),
     paths: cli.Rest(.{ .complete = app.cat(.keep_arg), .help = "the files or directories to keep, with --retire-machine or --unretire-machine the machine id, or with --prune-aside the aside entries" }),
 };
@@ -40,13 +42,27 @@ const Spec = struct {
 pub const command = app.command(Spec, .{
     .name = "keep",
     .summary = "Keep files that do not sync: hub-root entries and files git does not carry",
-    .usage = "holt keep <path>... | --review [<path>] [--all] | --take-local <path> | --take-kept <path> | --take-aside <entry> | --prune-aside [--older-than <days>] [<entry>...] | --from <old key> [<path>] | --retire-machine [<machine-id>] | --unretire-machine [<machine-id>]",
+    .usage = "holt keep [--copy | --link] <path>... | --review [<path>] [--all] [--copy | --link] | --take-local <path> | --take-kept <path> | --take-aside <entry> | --prune-aside [--older-than <days>] [<entry>...] | --from <old key> [<path>] | --retire-machine [<machine-id>] | --unretire-machine [<machine-id>]",
     .group = .create,
     .needs_context = true,
-    .exclusive = &.{.{
-        .any_of = &.{ "review", "take_local", "take_kept", "take_aside", "prune_aside", "from", "retire_machine", "unretire_machine" },
-        .why = "each is a mode of its own",
-    }},
+    .exclusive = &.{
+        .{
+            .any_of = &.{ "review", "take_local", "take_kept", "take_aside", "prune_aside", "from", "retire_machine", "unretire_machine" },
+            .why = "each is a mode of its own",
+        },
+        .{
+            .any_of = &.{ "copy", "link" },
+            .why = "a path takes one form",
+        },
+        .{
+            .any_of = &.{ "copy", "take_local", "take_kept", "take_aside", "prune_aside", "from", "retire_machine", "unretire_machine" },
+            .why = "--copy sets the form of the clone paths keep or --review keeps",
+        },
+        .{
+            .any_of = &.{ "link", "take_local", "take_kept", "take_aside", "prune_aside", "from", "retire_machine", "unretire_machine" },
+            .why = "--link sets the form of the clone paths keep or --review keeps",
+        },
+    },
     .requires = &.{
         .{ .field = "all", .all_of = &.{"review"} },
         .{ .field = "older_than", .all_of = &.{"prune_aside"} },
@@ -98,8 +114,17 @@ pub const command = app.command(Spec, .{
     \\--unretire-machine undoes it. On a machine with no kept-file records
     \\it says there is nothing to retire.
     \\
+    \\A kept path is held in each working tree as a link to the kept copy,
+    \\or, with --copy, as regular files: each sync then brings changes
+    \\made on either side across, and reports a file changed on both. A
+    \\tool that will not follow a link gets a copy. [kept] form in the
+    \\config sets the form of every path without its own; a machine that
+    \\cannot create symlinks holds every path as a copy. --link turns a
+    \\copy back into a link. The takes work in the path's form.
+    \\
     \\Examples:
     \\  holt keep .clasp.json .superpowers
+    \\  holt keep --copy .claude/settings.local.json
     \\  holt keep --review --all
     \\  holt keep --take-local .env
     ,
@@ -119,7 +144,8 @@ fn run(ctx: *app.Ctx, a: cli.Args(Spec)) anyerror!u8 {
         const id = if (a.paths.len > 0) a.paths[0] else null;
         return if (a.retire_machine) retireMachine(ctx, id) else unretireMachine(ctx, id);
     }
-    if (a.review) return review(ctx, a.paths, a.all, a.yes);
+    const form: ?kept.forms.Form = if (a.copy) .copy else if (a.link) .link else null;
+    if (a.review) return review(ctx, a.paths, a.all, a.yes, form);
     if (a.take_local) |p| return take(ctx, p, .local, null);
     if (a.take_kept) |p| return take(ctx, p, .kept, null);
     if (a.take_aside) |e| return takeAside(ctx, e);
@@ -128,16 +154,22 @@ fn run(ctx: *app.Ctx, a: cli.Args(Spec)) anyerror!u8 {
 
     var failed = false;
     for (a.paths) |p| {
-        if (!try keepOne(ctx, p, a.yes)) failed = true;
+        if (!try keepOne(ctx, p, a.yes, form)) failed = true;
     }
     return if (failed) 1 else 0;
 }
 
-fn keepOne(ctx: *app.Ctx, raw: []const u8, yes: bool) !bool {
+fn keepOne(ctx: *app.Ctx, raw: []const u8, yes: bool, form: ?kept.forms.Form) !bool {
     return switch (try util.locate(ctx, raw, "keep")) {
         .refused => false,
-        .hub => |h| keepHub(ctx, h.project, h.abs),
-        .repo => |r| keepRepo(ctx, r.c, r.rel, r.abs, yes, null),
+        .hub => |h| {
+            if (form != null) {
+                try ctx.err.print("holt: {s} is a hub-root entry, project content rather than a kept path; --copy and --link do not apply\n", .{try app.tilde(ctx, h.abs)});
+                return false;
+            }
+            return keepHub(ctx, h.project, h.abs);
+        },
+        .repo => |r| keepRepo(ctx, r.c, r.rel, r.abs, yes, null, form),
     };
 }
 
@@ -232,7 +264,7 @@ fn sizeAllowed(ctx: *app.Ctx, abs: []const u8, bytes: u64, yes: bool) !bool {
 
 /// Keeps `rel` of the working tree `c`, under the locks the caller holds
 /// when `held` is set, reporting a refusal; returns whether it is kept.
-fn keepRepo(ctx: *app.Ctx, c: kept.clone.Clone, rel: []const u8, abs: []const u8, yes: bool, held: ?kept.Held) !bool {
+fn keepRepo(ctx: *app.Ctx, c: kept.clone.Clone, rel: []const u8, abs: []const u8, yes: bool, held: ?kept.Held, form: ?kept.forms.Form) !bool {
     const alloc = ctx.alloc;
     const k = try util.keptCtx(ctx);
     kept.clone.requireGit(alloc) catch |err| {
@@ -258,14 +290,18 @@ fn keepRepo(ctx: *app.Ctx, c: kept.clone.Clone, rel: []const u8, abs: []const u8
     index = try kept.store.loadIndex(alloc, k.layout);
 
     var found: Found = .{};
-    const got = kept.place.keepPath(k, &index, c.worktree, rel, .{ .invalid_names = &found.invalid, .would_hide = &found.would_hide, .differs = &found.differs, .negation = &found.negation, .held = held }) catch |err| {
+    const got = kept.place.keepPath(k, &index, c.worktree, rel, .{ .invalid_names = &found.invalid, .would_hide = &found.would_hide, .differs = &found.differs, .negation = &found.negation, .held = held, .form = form }) catch |err| {
         try reportKeepError(ctx, k, &index, c, rel, abs, err, found);
         return false;
     };
+    const as_copy = if (got.form == .copy) " (as a copy)" else "";
     switch (got.status) {
-        .already_kept => try ctx.out.print("already kept: {s}\n", .{try util.show(ctx, abs)}),
-        .kept => try ctx.out.print("kept {s} -> {s}\n", .{ try util.show(ctx, abs), try util.show(ctx, try k.layout.copyPath(alloc, c.key.?, rel)) }),
+        .already_kept => if (form != null) {
+            if (try util.reconcileAndShow(ctx, k, c.worktree, &.{rel})) return false;
+        } else try ctx.out.print("already kept: {s}\n", .{try util.show(ctx, abs)}),
+        .kept => try ctx.out.print("kept {s} -> {s}{s}\n", .{ try util.show(ctx, abs), try util.show(ctx, try k.layout.copyPath(alloc, c.key.?, rel)), as_copy }),
     }
+    if (got.unsettled) |u| try ctx.err.print("holt: {s}: the copy and the kept copy differ ({s}); run holt sync to see where\n", .{ try util.show(ctx, abs), @tagName(u.outcome) });
     try printKeepNotes(ctx, got.temp_entry, got.exec_not_kept, got.staging_left, got.hidden, abs);
     return true;
 }
@@ -392,13 +428,17 @@ fn take(ctx: *app.Ctx, raw: []const u8, which: Which, held: ?kept.Held) !u8 {
     switch (got.status) {
         .already_linked => try ctx.out.print("already linked: {s}\n", .{try util.show(ctx, r.abs)}),
         .taken => {
+            const copy = got.form == .copy;
             if (which == .local) {
-                try ctx.out.print("took the local copy of {s} as the kept copy, and linked it\n", .{try util.show(ctx, r.abs)});
+                try ctx.out.print("took the local copy of {s} as the kept copy{s}\n", .{ try util.show(ctx, r.abs), if (copy) "" else ", and linked it" });
                 if (got.kept_entry) |e| try ctx.out.print("the kept copy it replaced is in aside entry {s}\n", .{e});
             } else {
-                try ctx.out.print("linked {s} to its kept copy\n", .{try util.show(ctx, r.abs)});
+                if (copy) {
+                    try ctx.out.print("copied the kept copy of {s} over the local copy\n", .{try util.show(ctx, r.abs)});
+                } else try ctx.out.print("linked {s} to its kept copy\n", .{try util.show(ctx, r.abs)});
                 if (got.local_entry) |e| try ctx.out.print("the local copy is in aside entry {s}\n", .{e});
             }
+            if (got.unsettled) |u| try ctx.err.print("holt: {s}: the copy and the kept copy differ ({s}); run holt sync to see where\n", .{ try util.show(ctx, r.abs), @tagName(u.outcome) });
         },
     }
     try printKeepNotes(ctx, got.temp_entry, got.exec_not_kept, got.staging_left, got.hidden, r.abs);
@@ -427,6 +467,8 @@ fn takeAside(ctx: *app.Ctx, stamp: []const u8) !u8 {
     };
     try ctx.out.print("made aside entry {s} the kept copy of {s} in {s}\n", .{ stamp, got.rel, got.key });
     if (got.kept_entry) |e| try ctx.out.print("the kept copy it replaced is in aside entry {s}\n", .{e});
+    if (got.local_entry) |e| try ctx.out.print("the local copy it replaced is in aside entry {s}\n", .{e});
+    if (got.unsettled) |u| try ctx.err.print("holt: {s}: the copy and the kept copy differ ({s}); run holt sync to see where\n", .{ got.rel, @tagName(u.outcome) });
     for (got.staging_left) |l| try ctx.err.print("holt: staging left in place: {s} ({s})\n", .{ try util.show(ctx, l.slot), l.reason });
 
     const c = kept.clone.inspect(alloc, cwd, k.code_root) catch null;
@@ -722,6 +764,8 @@ const Review = struct {
     ctx: *app.Ctx,
     k: kept.Ctx,
     yes: bool,
+    /// The form `--copy` or `--link` keeps each path in; null for its own.
+    form: ?kept.forms.Form = null,
     /// The command that reruns the review answering yes.
     retry: []const u8,
     items: std.ArrayList(Item) = .empty,
@@ -812,7 +856,7 @@ fn withNever(r: *Review, a: std.mem.Allocator, base: []const Answer) ![]const An
 /// keeping what an auto pattern names, and asks about each. Creates nothing
 /// until the first answer that writes; without a terminal it prints each
 /// candidate with its command and exits 1 when there are any.
-fn review(ctx: *app.Ctx, raw_paths: []const []const u8, all: bool, yes: bool) !u8 {
+fn review(ctx: *app.Ctx, raw_paths: []const []const u8, all: bool, yes: bool, form: ?kept.forms.Form) !u8 {
     const alloc = ctx.alloc;
     const ws = ctx.context.?.ws;
     const k = try util.keptCtx(ctx);
@@ -820,7 +864,7 @@ fn review(ctx: *app.Ctx, raw_paths: []const []const u8, all: bool, yes: bool) !u
         try ctx.err.print("holt: {s}\n", .{try kept.clone.gitTooOld(alloc)});
         return 1;
     };
-    var r: Review = .{ .ctx = ctx, .k = k, .yes = yes, .retry = "holt keep --review --all --yes" };
+    var r: Review = .{ .ctx = ctx, .k = k, .yes = yes, .form = form, .retry = "holt keep --review --all --yes" };
     r.store_ok = try kept.content.entryAt(try k.layout.keptDir(alloc)) != .absent;
 
     var clones: std.ArrayList([]const u8) = .empty;
@@ -1013,7 +1057,7 @@ fn listClone(r: *Review, path: []const u8) !void {
                     const unsettled = for (report.items) |i| {
                         if (i.unsettled and i.worktree == null and std.mem.eql(u8, i.rel, cand.rel)) break i;
                     } else null;
-                    if (unsettled) |i| if (i.outcome != .local_differs) {
+                    if (unsettled) |i| if (i.outcome != .local_differs and i.outcome != .copy_conflict) {
                         const hint = try kept_hints.forItem(ctx, l.worktree, report.resolved orelse report.key, r.k.layout.synced_root, i);
                         try r.items.append(alloc, .{ .kind = .unsettled, .root = l.worktree, .c = lc, .rel = cand.rel, .abs = abs, .dir = dir, .bytes = 0, .everywhere = "", .hint = try kept_hints.renderDash(alloc, hint) });
                         continue;
@@ -1306,7 +1350,7 @@ fn otherMatches(r: *Review, line: []const u8, except: []const []const u8) !usize
 fn keepItem(r: *Review, it: *Item) !bool {
     it.done = true;
     const c = it.c orelse return false;
-    const ok = try keepRepo(r.ctx, c, it.rel, it.abs, r.yes, r.held);
+    const ok = try keepRepo(r.ctx, c, it.rel, it.abs, r.yes, r.held, r.form);
     if (!ok) r.failed = true;
     return ok;
 }
@@ -1752,7 +1796,7 @@ test "keep --take-aside: makes an entry the kept copy and links it here; a bad e
 
 fn keptCtxOf(f: *Fx) !kept.Ctx {
     const env = app.envOf_current();
-    return .{ .alloc = f.a(), .env = env, .layout = .{ .synced_root = f.ws.cfg.synced_root }, .code_root = f.ws.cfg.code_root, .machine_id = try kept.machine.load(f.a(), env) };
+    return .{ .alloc = f.a(), .env = env, .layout = .{ .synced_root = f.ws.cfg.synced_root }, .code_root = f.ws.cfg.code_root, .machine_id = try kept.machine.load(f.a(), env), .kept_form = f.ws.cfg.kept_form };
 }
 
 fn writeTmp(f: *Fx, data: []const u8) ![]const u8 {
@@ -2624,4 +2668,24 @@ test "keep, unkeep, review, the takes, doctor --retire, and restore: after a bac
     try fsutil.copyTree(a, try std.Io.Dir.path.join(a, &.{ w.ws.cfg.synced_root, "kept" }), try std.Io.Dir.path.join(a, &.{ moved.cfg.synced_root, "kept" }));
     try testing.expectEqual(@as(u8, 0), (try testutil.runCmd(a, @import("sync.zig").command.run, moved, &.{})).code);
     try testing.expectEqual(@as(u8, 0), (try testutil.runCmd(a, command.run, moved, &.{ env, "--yes" })).code);
+}
+
+test "keep --copy on a linked path turns the link into a copy at once and records the choice" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sb = try testutil.Sandbox.init(testing.allocator);
+    defer sb.deinit();
+    var w = try @import("../kept_cmd.zig").TestWorld.init(arena, &sb, true);
+    defer w.deinit();
+    try w.keep(arena, ".envrc", "env\n");
+    const abs = try fsutil.joinSlashy(arena, w.clone, ".envrc");
+    try testing.expectEqual(kept.content.Entry.symlink, try kept.content.entryAt(abs));
+
+    const got = try testutil.runCmd(arena, command.run, w.ws, &.{ "--copy", abs });
+    try testing.expectEqual(@as(u8, 0), got.code);
+    try testing.expect(std.mem.find(u8, got.out, "copied ") != null);
+    try testing.expectEqual(kept.content.Entry.file, try kept.content.entryAt(abs));
+    const common_dir = try std.Io.Dir.path.join(arena, &.{ w.clone, ".git" });
+    try testing.expectEqual(kept.forms.Form.copy, (try kept.forms.read(arena, common_dir)).of(".envrc").?);
 }

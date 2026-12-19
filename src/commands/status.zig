@@ -390,13 +390,15 @@ fn run(ctx: *app.Ctx, a: cli.Args(Spec)) anyerror!u8 {
 
 /// Emits `org_filter`/`project_query`'s selected projects as a compact JSON
 /// array: `{ project, repos: [{ name, state, branch, not_linked,
-/// not_restored, not_kept, will_keep, nested, unlisted }], local_only,
-/// unjudged }`. `state` collapses
+/// not_restored, not_kept, will_keep, nested, unlisted,
+/// copies_not_synced }], local_only, unjudged }`. `state` collapses
 /// dirty/unpushed findings into one of
 /// clean|dirty|unpushed|no-upstream|missing|unreadable, in that precedence
 /// when more than one applies; kept files never change it. `not_linked`
-/// lists the kept paths not linked, but for `not_restored`, the purged
-/// paths the next `holt sync` restores from aside; `not_kept` counts the files not kept,
+/// lists the kept paths held as links that are not linked, but for
+/// `not_restored`, the purged paths the next `holt sync` restores from
+/// aside; `copies_not_synced` the kept paths held as copies that the next
+/// `holt sync` exchanges or reports; `not_kept` counts the files not kept,
 /// `will_keep` those an auto pattern matches, which the next `holt sync`
 /// keeps, `nested` the nested repositories git's listing shows, and `unlisted` the
 /// working trees and submodules git could not list; while `kept/` is not
@@ -460,6 +462,7 @@ fn runJson(ctx: *app.Ctx, ws: *const workspace.Workspace, view: *const KeptView,
             const kp: ?KeptProbe = kept_probes.get(clone_path);
             var nl_items: std.ArrayList(json.Value) = .empty;
             var nr_items: std.ArrayList(json.Value) = .empty;
+            var cs_items: std.ArrayList(json.Value) = .empty;
             var not_kept: json.Value = .null;
             var will_keep: json.Value = .null;
             var nested: json.Value = .null;
@@ -468,7 +471,8 @@ fn runJson(ctx: *app.Ctx, ws: *const workspace.Workspace, view: *const KeptView,
                 if (k.failed == null) {
                     for (k.not_linked) |n| {
                         const restores = if (n.item) |i| i.outcome == .purged_restored else false;
-                        try (if (restores) &nr_items else &nl_items).append(alloc, .{ .string = n.rel });
+                        const copy = if (n.item) |i| i.copy else false;
+                        try (if (copy) &cs_items else if (restores) &nr_items else &nl_items).append(alloc, .{ .string = n.rel });
                     }
                     not_kept = .{ .integer = @intCast(k.not_kept) };
                     will_keep = .{ .integer = @intCast(k.will_keep) };
@@ -482,6 +486,7 @@ fn runJson(ctx: *app.Ctx, ws: *const workspace.Workspace, view: *const KeptView,
             try repo_obj.put(alloc, "will_keep", will_keep);
             try repo_obj.put(alloc, "nested", nested);
             try repo_obj.put(alloc, "unlisted", unlisted);
+            try repo_obj.put(alloc, "copies_not_synced", .{ .array = cs_items.items });
             try repo_items.append(alloc, .{ .object = repo_obj });
         }
 
@@ -569,23 +574,31 @@ fn notLinkedLines(ctx: *app.Ctx, ws: *const workspace.Workspace, clone_path: []c
     const a = ctx.alloc;
     var aw: std.Io.Writer.Allocating = .init(a);
     var rest: std.ArrayList(kept_cmd.NotLinked) = .empty;
+    var copies: std.ArrayList(kept_cmd.NotLinked) = .empty;
     var restores: usize = 0;
     for (kp.not_linked) |n| {
-        if (n.item) |i| if (i.outcome == .purged_restored) {
-            restores += 1;
-            continue;
-        };
+        if (n.item) |i| {
+            if (i.copy) {
+                try copies.append(a, n);
+                continue;
+            }
+            if (i.outcome == .purged_restored) {
+                restores += 1;
+                continue;
+            }
+        }
         try rest.append(a, n);
     }
-    try aw.writer.writeAll(try unlinkedLines(ctx, ws, clone_path, rest.items));
+    try aw.writer.writeAll(try unlinkedLines(ctx, ws, clone_path, rest.items, "not linked"));
+    try aw.writer.writeAll(try unlinkedLines(ctx, ws, clone_path, copies.items, if (copies.items.len == 1) "copy not synced" else "copies not synced"));
     if (restores > 0) try aw.writer.print("    {d} purged path{s} not restored yet (run: holt sync)\n", .{ restores, if (restores == 1) "" else "s" });
     return aw.written();
 }
 
-/// The `N not linked` lines for `not_linked`: one line with the hint when
+/// The `N <what>` lines for `not_linked`: one line with the hint when
 /// every path shares it (`holt sync` for what linking alone settles),
 /// otherwise one line per path with its own.
-fn unlinkedLines(ctx: *app.Ctx, ws: *const workspace.Workspace, clone_path: []const u8, not_linked: []const kept_cmd.NotLinked) ![]const u8 {
+fn unlinkedLines(ctx: *app.Ctx, ws: *const workspace.Workspace, clone_path: []const u8, not_linked: []const kept_cmd.NotLinked, what: []const u8) ![]const u8 {
     const a = ctx.alloc;
     var aw: std.Io.Writer.Allocating = .init(a);
     if (not_linked.len == 0) return aw.written();
@@ -602,10 +615,10 @@ fn unlinkedLines(ctx: *app.Ctx, ws: *const workspace.Workspace, clone_path: []co
         if (!std.mem.eql(u8, h.*, hints[0])) same = false;
     }
     if (same and std.mem.startsWith(u8, hints[0], "run: ")) {
-        try aw.writer.print("    {d} not linked ({s})\n", .{ not_linked.len, hints[0] });
+        try aw.writer.print("    {d} {s} ({s})\n", .{ not_linked.len, what, hints[0] });
         return aw.written();
     }
-    try aw.writer.print("    {d} not linked:\n", .{not_linked.len});
+    try aw.writer.print("    {d} {s}:\n", .{ not_linked.len, what });
     for (not_linked, hints) |n, h| {
         const p = try util.q(ctx, try fsutil.joinSlashy(a, clone_path, n.rel));
         if (std.mem.startsWith(u8, h, "run: ")) {
@@ -1093,7 +1106,7 @@ test "run: --json reports each repo's state as a string, no ANSI escapes" {
     try testing.expectEqual(@as(u8, 0), got.code);
     try testing.expect(std.mem.find(u8, got.out, "\x1b[") == null);
 
-    const Repo = struct { name: []const u8, state: []const u8, branch: ?[]const u8, not_linked: [][]const u8, not_restored: [][]const u8, not_kept: ?u64, will_keep: ?u64, nested: ?u64, unlisted: ?u64 };
+    const Repo = struct { name: []const u8, state: []const u8, branch: ?[]const u8, not_linked: [][]const u8, not_restored: [][]const u8, not_kept: ?u64, will_keep: ?u64, nested: ?u64, unlisted: ?u64, copies_not_synced: [][]const u8 };
     const Entry = struct { project: []const u8, repos: []Repo, local_only: [][]const u8, unjudged: [][]const u8 };
     const parsed = try json.parseInto([]Entry, arena, got.out, .{});
     try testing.expectEqual(@as(usize, 1), parsed.len);
@@ -2151,4 +2164,24 @@ test "run: status never names a bare rm -rf of a record whose HEAD alone holds a
         }
     }
     if (failed) return error.TestUnexpectedResult;
+}
+
+test "run: a kept path held as a copy is reported as a copy not synced until sync exchanges it, never as not linked" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sb = try testutil.Sandbox.init(testing.allocator);
+    defer sb.deinit();
+    var w = try kept_cmd.TestWorld.init(arena, &sb, true);
+    defer w.deinit();
+    try w.keep(arena, ".envrc", "env\n");
+    const common_dir = try std.Io.Dir.path.join(arena, &.{ w.clone, ".git" });
+    try kept.forms.set(arena, common_dir, ".envrc", .copy);
+
+    const pending = try testutil.runCmd(arena, command.run, w.ws, &.{"proj"});
+    try testing.expect(has(pending.out, "    1 copy not synced (run: holt sync)\n"));
+    try testing.expect(!has(pending.out, "not linked"));
+    const js = try testutil.runCmd(arena, command.run, w.ws, &.{ "proj", "--json" });
+    try testing.expect(has(js.out, "\"not_linked\":[]"));
+    try testing.expect(has(js.out, "\"copies_not_synced\":[\".envrc\"]"));
 }

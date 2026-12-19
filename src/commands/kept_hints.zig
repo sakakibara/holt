@@ -417,6 +417,23 @@ fn itemHint(ctx: *app.Ctx, tree: []const u8, key: ?[]const u8, synced_root: []co
         .purged_unrestorable => .{ .what = try a.print("purged on another machine, and aside entry {s} does not hold a whole copy of it; its link points at nothing", .{i.entry orelse ""}), .run = try cmds(a, &.{try a.print("rm {s}", .{p})}) },
         .released_missing => .{ .what = "released, and its kept copy is gone", .run = try cmds(a, &.{try a.print("rm {s}", .{p})}) },
         .outside_sparse => .{ .what = "outside the sparse checkout, so not linked here" },
+        .copy_made => syncHint("held as a link where it should be a copy; sync replaces the link with a copy"),
+        .copy_restored => syncHint("the copy is missing here; sync writes it from the kept copy"),
+        .copy_pulled => syncHint("the kept copy changed; sync brings the change into this copy"),
+        .copy_push_replaced => if (i.entry) |e|
+            .{ .what = try a.print("the kept copy changed after this working tree's last push; this copy now holds it, and what it held is in aside entry {s}", .{e}) }
+        else
+            syncHint("the kept copy changed after this working tree's last push; sync brings the change into this copy"),
+        .copy_pushed => syncHint("this copy changed; sync writes the change to the kept copy"),
+        .copy_deleted_kept => syncHint("a file was removed from this copy; sync removes it from the kept copy, setting it aside first"),
+        .copy_deleted_local => syncHint("a file was removed from the kept copy; sync removes it from this copy, setting it aside first"),
+        .copy_conflict => .{
+            .what = if (i.detail) |d| try a.print("this copy and the kept copy cannot be settled ({s}); take one side", .{d}) else "this copy and the kept copy both changed; take one side",
+            .run = try cmds(a, &.{ try keepCmd(ctx, "--take-local ", p), try keepCmd(ctx, "--take-kept ", p) }),
+        },
+        .copy_kept_changing => .{ .what = try a.print("the kept directory is being replaced on another machine; sync again once {s} finishes, or take one side", .{backendName(ctx)}), .run = sync_only },
+        .copy_member_refused => .{ .what = "this copy holds a file whose name holt cannot keep; rename or remove it, then sync", .run = sync_only },
+        .copy_member_skipped => .{ .what = "this copy holds a link or special file, which holt leaves where it is and never copies" },
         .ok => .{ .what = "linked" },
         .tree_unrecorded => try unrecordedTree(ctx, i.worktree orelse tree, i.detail),
         .half_created_record => try halfCreated(ctx, i.detail orelse tree),

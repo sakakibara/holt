@@ -23,6 +23,9 @@ const place = @import("place.zig");
 const patterns = @import("patterns.zig");
 const ctx_mod = @import("ctx.zig");
 const interrupt = @import("interrupt.zig");
+const forms = @import("forms.zig");
+const copied = @import("copied.zig");
+const base_mod = @import("base.zig");
 const testing = std.testing;
 
 const io = fsutil.io;
@@ -101,8 +104,8 @@ pub const TakeOptions = struct {
 
 pub const TakeOutcome = struct {
     status: enum {
-        /// The path is linked to its kept copy, which now holds what the
-        /// command asked for.
+        /// The path is linked to its kept copy, or for a copy holds the
+        /// same files as it, which now holds what the command asked for.
         taken,
         /// A healthy link to the kept copy was already there: there was no
         /// local content to take or replace.
@@ -117,6 +120,10 @@ pub const TakeOutcome = struct {
     temp_entry: ?[]const u8 = null,
     /// As `place.KeepOutcome.exec_not_kept`.
     exec_not_kept: bool = false,
+    /// As `place.KeepOutcome.form`.
+    form: forms.Form = .link,
+    /// As `place.KeepOutcome.unsettled`.
+    unsettled: ?copied.Result = null,
     /// As `place.KeepOutcome.staging_left`.
     staging_left: []const place.Left = &.{},
     /// As `place.KeepOutcome.hidden`.
@@ -162,6 +169,19 @@ pub fn takeKept(ctx: Ctx, index: *const store.KeyIndex, path: []const u8, rel: [
     return takeHere(ctx, index, path, rel, .take_kept, opts);
 }
 
+/// The form `rel` takes in the working tree of `c`: its choice, else the
+/// config's, and a copy wherever this machine cannot create a link of
+/// `kind`.
+fn formIn(ctx: Ctx, c: clone.Clone, rel: []const u8, kind: content.Kind) !forms.Form {
+    const a = ctx.alloc;
+    if (((try forms.read(a, c.common_dir)).of(rel) orelse ctx.kept_form) == .copy) return .copy;
+    content.probeLink(a, try clone.stateDir(a, c.common_dir), kind) catch |err| switch (err) {
+        error.SymlinkPrivilege => return .copy,
+        else => return err,
+    };
+    return .link;
+}
+
 fn takeHere(ctx: Ctx, index: *const store.KeyIndex, path: []const u8, rel: []const u8, op: clone.Op, opts: TakeOptions) !TakeOutcome {
     const a = ctx.alloc;
     if (paths.keepable(rel)) |inv| return if (inv == .git_reads_unlinked) error.GitReadsUnlinked else error.InvalidPath;
@@ -196,10 +216,7 @@ fn takeHere(ctx: Ctx, index: *const store.KeyIndex, path: []const u8, rel: []con
     const src_hash = pre.src_hash;
     const kc_hash = pre.kc_hash;
     const link_kind = pre.link_kind;
-    content.probeLink(a, try clone.stateDir(a, c.common_dir), link_kind) catch |err| switch (err) {
-        error.SymlinkPrivilege => return error.NoSymlinkPrivilege,
-        else => return err,
-    };
+    const form = try formIn(ctx, c, rel, link_kind);
     _ = clone.worktrees(a, c) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.WorktreeListFailed,
@@ -226,10 +243,21 @@ fn takeHere(ctx: Ctx, index: *const store.KeyIndex, path: []const u8, rel: []con
         try interrupt.check(.take_facts);
     }
 
-    const exec_kept = place.swapInLink(t, rel, target, src_hash, link_kind, op == .take_local) catch |err| switch (err) {
-        error.SymlinkPrivilege => return error.NoSymlinkPrivilege,
-        else => return err,
-    };
+    var exec_kept = true;
+    var unsettled: ?copied.Result = null;
+    if (form == .link) {
+        exec_kept = place.swapInLink(t, rel, target, src_hash, link_kind, op == .take_local) catch |err| switch (err) {
+            error.SymlinkPrivilege => return error.NoSymlinkPrivilege,
+            else => return err,
+        };
+    } else {
+        if (op == .take_kept) {
+            if (!try place.deleteIfHash(a, src, src_hash)) return error.LocalChanged;
+            try copied.restore(t, rel, target, try content.hashPath(a, target));
+        }
+        const r = try copied.settle(t, rel, link_kind);
+        if (r.unsettled) unsettled = r;
+    }
     try interrupt.check(.take_link);
 
     try clone.clearPending(a, c.common_dir, c.tree, rel);
@@ -242,7 +270,7 @@ fn takeHere(ctx: Ctx, index: *const store.KeyIndex, path: []const u8, rel: []con
         error.OutOfMemory => return err,
         else => try std.mem.concat(a, place.Hidden, &.{ guarded, &.{.{ .found = .{ .worktree = c.worktree, .rel = ".", .entry = .other, .why = .failed, .detail = @errorName(err) } }} }),
     };
-    return .{ .status = .taken, .local_entry = local.stamp, .kept_entry = kept_entry, .temp_entry = settled.entry, .exec_not_kept = !exec_kept, .staging_left = left, .hidden = hidden };
+    return .{ .status = .taken, .local_entry = local.stamp, .kept_entry = kept_entry, .temp_entry = settled.entry, .exec_not_kept = !exec_kept, .form = form, .unsettled = unsettled, .staging_left = left, .hidden = hidden };
 }
 
 const Pre = struct {
@@ -338,6 +366,12 @@ pub const AsideTaken = struct {
     /// The aside entry holding the kept copy it replaced; null when the
     /// kept copy already held the entry's content or was absent.
     kept_entry: ?[]const u8 = null,
+    /// For a working tree holding the path as a copy: the aside entry
+    /// holding the local content the entry replaced there.
+    local_entry: ?[]const u8 = null,
+    /// For a working tree holding the path as a copy: a file of it holt
+    /// could not settle with the kept copy (`copied.Result`).
+    unsettled: ?copied.Result = null,
     staging_left: []const place.Left = &.{},
 };
 
@@ -415,6 +449,21 @@ pub fn takeAside(ctx: Ctx, index: *const store.KeyIndex, stamp: []const u8, work
     try store.removeReleased(a, ctx.layout, key, rel);
     try interrupt.check(.take_facts);
 
+    if (here) |o| if (try formIn(ctx, o.c, rel, want.kind) == .copy and try link.parentsReal(a, o.c.worktree, rel)) {
+        const t: place.Tree = .{ .ctx = ctx, .c = o.c, .key = key, .chain = &.{key}, .roots = try store.syncedRoots(a, ctx.layout) };
+        const cp = try fsutil.joinSlashy(a, o.c.worktree, rel);
+        const local = try content.entryAt(cp);
+        if (local == .file or local == .dir) {
+            const e = try aside.ensureAside(a, ctx.layout, o.c.common_dir, ctx.machine_id, key, rel, cp, .replaced, .whole);
+            out.local_entry = e.stamp;
+            if (!try place.deleteIfHash(a, cp, e.hash)) return error.LocalChanged;
+        }
+        if (local == .file or local == .dir or local == .absent) {
+            try copied.restore(t, rel, target, want);
+            const r = try copied.settle(t, rel, want.kind);
+            if (r.unsettled) out.unsettled = r;
+        }
+    };
     if (here) |o| try clone.clearPending(a, o.c.common_dir, o.c.tree, rel);
     out.staging_left = place.clearStaging(a, ctx.layout, ctx.machine_id, key) catch |err| switch (err) {
         error.OutOfMemory => return err,
@@ -702,6 +751,8 @@ pub fn unkeep(ctx: Ctx, index: *const store.KeyIndex, path: []const u8, rel: []c
         }
         try store.removeFacts(a, ctx.layout, key, rel);
         try ctx_mod.noteOwnWrite(ctx);
+        try base_mod.remove(a, o.c.common_dir, o.c.worktree, rel);
+        if ((try forms.read(a, o.c.common_dir)).of(rel) != null) try forms.set(a, o.c.common_dir, rel, null);
         out.status = .gone;
         return out;
     }
@@ -1035,7 +1086,8 @@ fn purgedAside(m: ?aside.Manifest) bool {
 }
 
 /// Adds to `out` what the unsettled items of `report` may need of the
-/// aside entries: the entries they name, and their paths in the key the
+/// aside entries: the entries they and their copy's members name, and
+/// their paths and those of their unsettled members in the key the
 /// working tree resolves to, since a plan names no entry it would set
 /// aside into and an earlier run may have.
 pub fn unsettledEntries(alloc: std.mem.Allocator, report: reconcile_mod.Report, out: *Referenced) !void {
@@ -1044,9 +1096,14 @@ pub fn unsettledEntries(alloc: std.mem.Allocator, report: reconcile_mod.Report, 
         if (!i.unsettled) continue;
         if (i.entry) |e| if (!paths.contains(out.entries.items, e)) try out.entries.append(alloc, e);
         for (i.entries) |e| if (!paths.contains(out.entries.items, e)) try out.entries.append(alloc, e);
+        for (i.members) |m| if (m.entry) |e| if (!paths.contains(out.entries.items, e)) try out.entries.append(alloc, e);
         if (key) |k| {
             const kr = try std.mem.concat(alloc, u8, &.{ k, "\x00", i.rel });
             if (!paths.contains(out.paths.items, kr)) try out.paths.append(alloc, kr);
+            for (i.members) |m| if (m.unsettled and m.path.len > 0) {
+                const mr = try std.mem.concat(alloc, u8, &.{ k, "\x00", i.rel, "/", m.path });
+                if (!paths.contains(out.paths.items, mr)) try out.paths.append(alloc, mr);
+            };
         }
     }
 }

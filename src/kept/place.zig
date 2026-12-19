@@ -20,6 +20,8 @@ const link = @import("link.zig");
 const sweep = @import("sweep.zig");
 const ctx_mod = @import("ctx.zig");
 const interrupt = @import("interrupt.zig");
+const forms = @import("forms.zig");
+const copied = @import("copied.zig");
 const testing = std.testing;
 
 const io = fsutil.io;
@@ -541,6 +543,11 @@ pub const KeepOptions = struct {
     /// Set, when keep refuses with `Negated`, to the line that makes git
     /// see the path (`clone.negation`).
     negation: ?*clone.Negation = null,
+    /// The form to keep the path in, recorded as the clone's choice for it
+    /// (`forms`) once it is kept; null keeps it in the form it already
+    /// takes there. A link where this machine cannot create one is
+    /// `NoSymlinkPrivilege`.
+    form: ?forms.Form = null,
 };
 
 pub const KeepOutcome = struct {
@@ -560,6 +567,11 @@ pub const KeepOutcome = struct {
     /// For `kept`: an executable bit of the content could not be given to
     /// the kept copy, whose filesystem refused it. Information only.
     exec_not_kept: bool = false,
+    /// The form the path is held in here.
+    form: forms.Form = .link,
+    /// For `kept` as a copy: a file of it holt could not settle with the
+    /// kept copy, reported as reconcile reports it (`copied.Result`).
+    unsettled: ?copied.Result = null,
     /// For `kept`: staging slots of the key that could not be cleared once
     /// the link was made (`clearStaging`), each left in place. The keep
     /// itself is done.
@@ -684,6 +696,7 @@ pub fn keepPath(ctx: Ctx, index: *const store.KeyIndex, worktree_path: []const u
     const local_dir = switch (try link.classify(a, src, target, &.{key}, t.roots, rel)) {
         .right => {
             if (pending != null) try clone.clearPending(a, c.common_dir, c.tree, rel);
+            if (opts.form) |f| try forms.set(a, c.common_dir, rel, f);
             if (ks.factsFor(rel).len > 0 or ks.isReleased(rel)) return .{ .status = .already_kept, .temp_entry = settled.entry };
             const h = try content.hashPath(a, target);
             try ctx_mod.writeOwnFact(ctx, key, rel, h.kind, &h.hex);
@@ -720,8 +733,12 @@ pub fn keepPath(ctx: Ctx, index: *const store.KeyIndex, worktree_path: []const u
     } else if (pending == null) {
         if (try pendingDownload(ctx, key, ks.factsFor(rel), null)) return error.KeptElsewhere;
     }
-    content.probeLink(a, try clone.stateDir(a, c.common_dir), src_hash.kind) catch |err| switch (err) {
-        error.SymlinkPrivilege => return error.NoSymlinkPrivilege,
+    var form = opts.form orelse (try forms.read(a, c.common_dir)).of(rel) orelse ctx.kept_form;
+    if (form == .link) content.probeLink(a, try clone.stateDir(a, c.common_dir), src_hash.kind) catch |err| switch (err) {
+        error.SymlinkPrivilege => {
+            if (opts.form == .link) return error.NoSymlinkPrivilege;
+            form = .copy;
+        },
         else => return err,
     };
     _ = try store.checkKey(a, ctx.layout, index, key, default_root, roots);
@@ -781,11 +798,19 @@ pub fn keepPath(ctx: Ctx, index: *const store.KeyIndex, worktree_path: []const u
     }
     try interrupt.check(.keep_place);
 
-    const exec_kept = replaceWithLink(t, rel, target, src_hash) catch |err| switch (err) {
-        error.SymlinkPrivilege => return error.NoSymlinkPrivilege,
-        else => return err,
-    };
+    var exec_kept = true;
+    var unsettled: ?copied.Result = null;
+    if (form == .link) {
+        exec_kept = replaceWithLink(t, rel, target, src_hash) catch |err| switch (err) {
+            error.SymlinkPrivilege => return error.NoSymlinkPrivilege,
+            else => return err,
+        };
+    } else {
+        const settled_copy = try copied.settle(t, rel, src_hash.kind);
+        if (settled_copy.unsettled) unsettled = settled_copy;
+    }
     try interrupt.check(.keep_link);
+    if (opts.form) |f| try forms.set(a, c.common_dir, rel, f);
 
     try clone.clearPending(a, c.common_dir, c.tree, rel);
     const left = clearStaging(a, ctx.layout, ctx.machine_id, key) catch |err| switch (err) {
@@ -798,7 +823,7 @@ pub fn keepPath(ctx: Ctx, index: *const store.KeyIndex, worktree_path: []const u
         else => try std.mem.concat(a, Hidden, &.{ guarded, &.{.{ .found = .{ .worktree = c.worktree, .rel = ".", .entry = .other, .why = .failed, .detail = @errorName(err) } }} }),
     };
     try interrupt.check(.keep_clear);
-    return .{ .status = .kept, .entry = entry.stamp, .temp_entry = settled.entry, .exec_not_kept = !exec_kept, .staging_left = left, .hidden = hidden };
+    return .{ .status = .kept, .entry = entry.stamp, .temp_entry = settled.entry, .exec_not_kept = !exec_kept, .form = form, .unsettled = unsettled, .staging_left = left, .hidden = hidden };
 }
 
 /// Whether another machine's content for a path, named by one of `facts`,
@@ -1229,7 +1254,7 @@ fn testTree(f: *Fixture) !Tree {
     try map.put("HOME", f.root);
     try map.put("XDG_STATE_HOME", try f.path("state"));
     return .{
-        .ctx = .{ .alloc = a, .env = .{ .map = map }, .layout = .{ .synced_root = try f.path("synced") }, .code_root = f.root, .machine_id = mid },
+        .ctx = .{ .alloc = a, .env = .{ .map = map }, .layout = .{ .synced_root = try f.path("synced") }, .code_root = f.root, .machine_id = mid, .kept_form = .link },
         .c = .{ .worktree = worktree, .git_dir = common, .common_dir = common, .tree = ".", .main = worktree, .main_toplevel = worktree, .key = test_key },
         .key = test_key,
         .chain = &.{test_key},

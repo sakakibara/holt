@@ -1248,7 +1248,7 @@ test "released: an online-only kept copy is never copied, a gone target is taken
     try testing.expectEqualStrings(not_holts, (try content.readLink(a, try m.path("theirs"))).?);
 }
 
-test "without symlink privilege: keep moves nothing, and reconcile leaves content where it is" {
+test "without symlink privilege: keep and reconcile hold kept paths as copies" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -1268,18 +1268,33 @@ test "without symlink privilege: keep moves nothing, and reconcile leaves conten
     try mb.write("new", "n");
 
     content.no_symlinks_for_test = true;
-    try testing.expectError(error.NoSymlinkPrivilege, mb.keep("new"));
+    const kept_new = try mb.keep("new");
+    try testing.expectEqual(@import("forms.zig").Form.copy, kept_new.form);
+    try testing.expect(kept_new.unsettled == null);
     const c = try clone.inspect(a, mb.clone, mb.ctx.code_root);
     try testing.expectEqual(@as(usize, 0), (try clone.readPending(a, c.common_dir)).len);
+    try testing.expectEqual(content.Entry.file, try mb.entry("new"));
     try testing.expectEqualStrings("n", try mb.read("new"));
+    try testing.expectEqualStrings("n", try content.readSmall(a, try mb.keptPath("new")));
+    const explicit = try mb.ctx.alloc.create(@import("place.zig").KeepOptions);
+    explicit.* = .{ .form = .link };
+    try mb.write("other", "o");
+    const index = try store.loadIndex(a, mb.ctx.layout);
+    try testing.expectError(error.NoSymlinkPrivilege, @import("place.zig").keepPath(mb.ctx, &index, mb.clone, "other", explicit.*));
 
     const r = try mb.reconcile();
-    content.no_symlinks_for_test = false;
-    try testing.expect(!(try expectItem(r, "linkme", .no_symlink_privilege)).unsettled);
-    _ = try expectItem(r, "same", .no_symlink_privilege);
-    try testing.expectEqual(content.Entry.absent, try mb.entry("linkme"));
+    try testing.expect(!(try expectItem(r, "linkme", .copy_restored)).unsettled);
+    try testing.expect(!(try expectItem(r, "same", .ok)).unsettled);
+    try testing.expectEqual(content.Entry.file, try mb.entry("linkme"));
+    try testing.expectEqualStrings("l", try mb.read("linkme"));
     try testing.expectEqual(content.Entry.file, try mb.entry("same"));
     try testing.expectEqualStrings("s", try mb.read("same"));
+
+    try mb.write("linkme", "edited on b");
+    _ = try expectItem(try mb.reconcile(), "linkme", .copy_pushed);
+    content.no_symlinks_for_test = false;
+    try testing.expectEqualStrings("edited on b", try content.readSmall(a, try mb.keptPath("linkme")));
+    try testing.expectEqualStrings("?? other\n", try gitStatus(mb));
 }
 
 test "a bad earlier-identity marker is reported" {
@@ -4283,4 +4298,366 @@ test "a merge whose set-aside fails: the next reconcile links the absorbed paths
     try testing.expect(try m.linked("notes/a"));
     try testing.expectEqualStrings("A", try m.read("notes/a"));
     try testing.expectEqualStrings("B", try m.read("notes/sub/b"));
+}
+
+fn copyMember(r: reconcile_mod.Report, rel: []const u8, member: []const u8) !@import("copied.zig").Member {
+    for (r.items) |i| {
+        if (!std.mem.eql(u8, i.rel, rel)) continue;
+        for (i.members) |m| if (std.mem.eql(u8, m.path, member)) return m;
+    }
+    std.debug.print("no member {s} of {s}; items:\n", .{ member, rel });
+    for (r.items) |i| {
+        std.debug.print("  {s}: {s}\n", .{ i.rel, @tagName(i.outcome) });
+        for (i.members) |m| std.debug.print("    {s}: {s}\n", .{ m.path, @tagName(m.outcome) });
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "copies: a machine holding a directory as a copy exchanges edits both ways with a machine holding it as a link, and git sees neither" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var sb = try testutil.Sandbox.init(testing.allocator);
+    defer sb.deinit();
+    var w = try World.init(a, &sb, 2);
+    const ma = w.m(0);
+    const mb = w.m(1);
+    mb.ctx.kept_form = .copy;
+
+    try ma.write(".claude/settings.local.json", "{\"allow\":[]}");
+    try ma.write(".claude/agents/x.md", "x");
+    _ = try ma.keep(".claude");
+    try w.deliver(0, 1);
+
+    const first = try mb.reconcile();
+    try testing.expect((try expectItem(first, ".claude", .copy_restored)).done);
+    try testing.expectEqual(content.Entry.dir, try mb.entry(".claude"));
+    try testing.expectEqualStrings("{\"allow\":[]}", try mb.read(".claude/settings.local.json"));
+    try testing.expectEqual(@as(usize, 0), (try gitStatus(mb)).len);
+    try testing.expectEqual(@as(usize, 0), (try mb.reconcile()).unsettledCount());
+
+    try mb.write(".claude/settings.local.json", "{\"allow\":[\"Bash\"]}");
+    try mb.write(".claude/new.md", "new on b");
+    const pushed = try mb.reconcile();
+    try testing.expectEqual(@import("copy.zig").Outcome.copy_pushed, (try copyMember(pushed, ".claude", "settings.local.json")).outcome);
+    try testing.expectEqual(@import("copy.zig").Outcome.copy_pushed, (try copyMember(pushed, ".claude", "new.md")).outcome);
+    try w.deliver(1, 0);
+    try testing.expectEqualStrings("{\"allow\":[\"Bash\"]}", try ma.read(".claude/settings.local.json"));
+    try testing.expectEqualStrings("new on b", try ma.read(".claude/new.md"));
+
+    try ma.write(".claude/agents/x.md", "x edited on a");
+    try w.deliver(0, 1);
+    const pulled = try mb.reconcile();
+    try testing.expectEqual(@import("copy.zig").Outcome.copy_pulled, (try copyMember(pulled, ".claude", "agents/x.md")).outcome);
+    try testing.expectEqualStrings("x edited on a", try mb.read(".claude/agents/x.md"));
+    try testing.expectEqual(@as(usize, 0), (try gitStatus(mb)).len);
+    try testing.expectEqual(@as(usize, 0), (try mb.reconcile()).unsettledCount());
+}
+
+test "copies: both sides changing one file is a conflict that moves nothing, and the local version is set aside" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var sb = try testutil.Sandbox.init(testing.allocator);
+    defer sb.deinit();
+    var w = try World.init(a, &sb, 2);
+    const ma = w.m(0);
+    const mb = w.m(1);
+    mb.ctx.kept_form = .copy;
+
+    try ma.write(".envrc", "v1");
+    _ = try ma.keep(".envrc");
+    try w.deliver(0, 1);
+    _ = try expectItem(try mb.reconcile(), ".envrc", .copy_restored);
+
+    try ma.write(".envrc", "v2 on a");
+    try mb.write(".envrc", "v2 on b");
+    try w.deliver(0, 1);
+    const r = try mb.reconcile();
+    try testing.expect((try expectItem(r, ".envrc", .copy_conflict)).unsettled);
+    try testing.expectEqualStrings("v2 on b", try mb.read(".envrc"));
+    try testing.expectEqualStrings("v2 on a", try content.readSmall(a, try mb.keptPath(".envrc")));
+    const held = for (r.items) |i| {
+        if (std.mem.eql(u8, i.rel, ".envrc") and i.entry != null) break true;
+    } else false;
+    const local_hex = try content.hashFile(a, try mb.path(".envrc"));
+    const in_aside = (try aside.findEntries(a, mb.ctx.layout, key, ".envrc", &local_hex)).len > 0;
+    try testing.expect(held or in_aside);
+}
+
+test "copies: setting the form converts an existing link, and a per-path choice overrides the config" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var sb = try testutil.Sandbox.init(testing.allocator);
+    defer sb.deinit();
+    var w = try World.init(a, &sb, 1);
+    const m = w.m(0);
+
+    try m.write(".claude/settings.local.json", "{}");
+    try m.write(".envrc", "env");
+    _ = try m.keep(".claude");
+    _ = try m.keep(".envrc");
+    try testing.expect(try m.linked(".claude"));
+
+    const c = try clone.inspect(a, m.clone, m.ctx.code_root);
+    try @import("forms.zig").set(a, c.common_dir, ".claude", .copy);
+    const r = try m.reconcile();
+    try testing.expect((try expectItem(r, ".claude", .copy_made)).done);
+    _ = try expectItem(r, ".envrc", .ok);
+    try testing.expectEqual(content.Entry.dir, try m.entry(".claude"));
+    try testing.expect(try m.linked(".envrc"));
+
+    m.ctx.kept_form = .copy;
+    _ = try expectItem(try m.reconcile(), ".envrc", .copy_made);
+    try testing.expectEqual(content.Entry.file, try m.entry(".envrc"));
+    try @import("forms.zig").set(a, c.common_dir, ".envrc", .link);
+    _ = try expectItem(try m.reconcile(), ".envrc", .relinked);
+    try testing.expect(try m.linked(".envrc"));
+    try testing.expectEqual(@as(usize, 0), (try gitStatus(m)).len);
+}
+
+test "copies: plan reports what an exchange would do and writes nothing" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var sb = try testutil.Sandbox.init(testing.allocator);
+    defer sb.deinit();
+    var w = try World.init(a, &sb, 2);
+    const ma = w.m(0);
+    const mb = w.m(1);
+    mb.ctx.kept_form = .copy;
+
+    try ma.write(".envrc", "v1");
+    _ = try ma.keep(".envrc");
+    try w.deliver(0, 1);
+    const planned = try harness.reconcileIn(mb.ctx, mb.clone, .plan);
+    try testing.expect(!(try expectItem(planned, ".envrc", .copy_restored)).done);
+    try testing.expectEqual(content.Entry.absent, try mb.entry(".envrc"));
+    _ = try mb.reconcile();
+
+    try ma.write(".envrc", "v2");
+    try w.deliver(0, 1);
+    const again = try harness.reconcileIn(mb.ctx, mb.clone, .plan);
+    try testing.expect(!(try expectItem(again, ".envrc", .copy_pulled)).done);
+    try testing.expectEqualStrings("v1", try mb.read(".envrc"));
+}
+
+test "copies: each working tree of a clone keeps its own base" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var sb = try testutil.Sandbox.init(testing.allocator);
+    defer sb.deinit();
+    var w = try World.init(a, &sb, 1);
+    const m = w.m(0);
+    m.ctx.kept_form = .copy;
+
+    try m.write(".envrc", "v1");
+    _ = try m.keep(".envrc");
+    _ = try m.reconcile();
+    const wt_path = try std.Io.Dir.path.join(a, &.{ std.Io.Dir.path.dirname(m.clone).?, "widget@worktrees", "feature" });
+    try m.git(&sb, &.{ "worktree", "add", "-q", "-b", "feature", wt_path });
+    const wt = try fsutil.realPathOrSelf(a, try std.Io.Dir.path.resolveAlloc(a, &.{wt_path}));
+    _ = try expectItem(try harness.reconcileIn(m.ctx, wt, .apply), ".envrc", .copy_restored);
+
+    try m.write(".envrc", "v2 in main");
+    _ = try expectItem(try m.reconcile(), ".envrc", .copy_pushed);
+    _ = try expectItem(try harness.reconcileIn(m.ctx, wt, .apply), ".envrc", .copy_pulled);
+    try testing.expectEqualStrings("v2 in main", try content.readSmall(a, try fsutil.joinSlashy(a, wt, ".envrc")));
+    _ = try expectItem(try m.reconcile(), ".envrc", .ok);
+}
+
+test "copies: a member deleted on the copy while edited through a link elsewhere is a conflict" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var sb = try testutil.Sandbox.init(testing.allocator);
+    defer sb.deinit();
+    var w = try World.init(a, &sb, 2);
+    const ma = w.m(0);
+    const mb = w.m(1);
+    mb.ctx.kept_form = .copy;
+
+    try ma.write(".claude/a.md", "a");
+    try ma.write(".claude/b.md", "b");
+    _ = try ma.keep(".claude");
+    try w.deliver(0, 1);
+    _ = try mb.reconcile();
+
+    try std.Io.Dir.cwd().deleteFile(io(), try mb.path(".claude/a.md"));
+    try ma.write(".claude/a.md", "a edited on a");
+    try w.deliver(0, 1);
+    const r = try mb.reconcile();
+    try testing.expectEqual(@import("copy.zig").Outcome.copy_conflict, (try copyMember(r, ".claude", "a.md")).outcome);
+    try testing.expectEqualStrings("a edited on a", try content.readSmall(a, try mb.keptPath(".claude/a.md")));
+}
+
+test "copies: keep --copy keeps a path as a copy and records the choice; keep --link on it turns it back into a link at once" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var sb = try testutil.Sandbox.init(testing.allocator);
+    defer sb.deinit();
+    var w = try World.init(a, &sb, 1);
+    const m = w.m(0);
+
+    try m.write(".claude/settings.local.json", "{}");
+    const index = try store.loadIndex(a, m.ctx.layout);
+    const got = try place.keepPath(m.ctx, &index, m.clone, ".claude", .{ .form = .copy });
+    try testing.expectEqual(@import("forms.zig").Form.copy, got.form);
+    try testing.expectEqual(content.Entry.dir, try m.entry(".claude"));
+    try testing.expectEqualStrings("{}", try content.readSmall(a, try m.keptPath(".claude/settings.local.json")));
+    const c = try clone.inspect(a, m.clone, m.ctx.code_root);
+    try testing.expectEqual(@import("forms.zig").Form.copy, (try @import("forms.zig").read(a, c.common_dir)).of(".claude").?);
+    try testing.expectEqual(@as(usize, 0), (try gitStatus(m)).len);
+    _ = try expectItem(try m.reconcile(), ".claude", .ok);
+
+    const again = try place.keepPath(m.ctx, &index, m.clone, ".claude", .{ .form = .link });
+    try testing.expectEqual(@import("forms.zig").Form.link, again.form);
+    try testing.expect(try m.linked(".claude"));
+    _ = try expectItem(try m.reconcile(), ".claude", .ok);
+    try testing.expect(try @import("base.zig").read(a, c.common_dir, c.worktree, ".claude", try @import("base.zig").treeId(a, c.git_dir, false)) == .absent);
+}
+
+test "copies: the takes settle a conflict in the copy form, leaving regular files and a fresh base" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var sb = try testutil.Sandbox.init(testing.allocator);
+    defer sb.deinit();
+    var w = try World.init(a, &sb, 2);
+    const ma = w.m(0);
+    const mb = w.m(1);
+    mb.ctx.kept_form = .copy;
+
+    try ma.write(".envrc", "v1");
+    _ = try ma.keep(".envrc");
+    try w.deliver(0, 1);
+    _ = try mb.reconcile();
+    try ma.write(".envrc", "v2 on a");
+    try mb.write(".envrc", "v2 on b");
+    try w.deliver(0, 1);
+    _ = try expectItem(try mb.reconcile(), ".envrc", .copy_conflict);
+
+    const index = try store.loadIndex(a, mb.ctx.layout);
+    const kept_taken = try ops.takeKept(mb.ctx, &index, mb.clone, ".envrc", .{});
+    try testing.expectEqual(@import("forms.zig").Form.copy, kept_taken.form);
+    try testing.expectEqual(content.Entry.file, try mb.entry(".envrc"));
+    try testing.expectEqualStrings("v2 on a", try mb.read(".envrc"));
+    try testing.expect(kept_taken.local_entry != null);
+    _ = try expectItem(try mb.reconcile(), ".envrc", .ok);
+
+    try mb.write(".envrc", "v3 on b");
+    try ma.write(".envrc", "v3 on a");
+    try w.deliver(0, 1);
+    _ = try expectItem(try mb.reconcile(), ".envrc", .copy_conflict);
+    const local_taken = try ops.takeLocal(mb.ctx, &index, mb.clone, ".envrc", .{});
+    try testing.expectEqual(@import("forms.zig").Form.copy, local_taken.form);
+    try testing.expectEqualStrings("v3 on b", try content.readSmall(a, try mb.keptPath(".envrc")));
+    try testing.expectEqualStrings("v3 on b", try mb.read(".envrc"));
+    _ = try expectItem(try mb.reconcile(), ".envrc", .ok);
+    try testing.expectEqual(@as(usize, 0), (try gitStatus(mb)).len);
+}
+
+test "copies: unkeep leaves a copy's files in place and drops its base and choice" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var sb = try testutil.Sandbox.init(testing.allocator);
+    defer sb.deinit();
+    var w = try World.init(a, &sb, 1);
+    const m = w.m(0);
+
+    try m.write(".envrc", "env");
+    const index = try store.loadIndex(a, m.ctx.layout);
+    _ = try place.keepPath(m.ctx, &index, m.clone, ".envrc", .{ .form = .copy });
+    const c = try clone.inspect(a, m.clone, m.ctx.code_root);
+    const bm = @import("base.zig");
+    try testing.expect(try bm.read(a, c.common_dir, c.worktree, ".envrc", try bm.treeId(a, c.git_dir, false)) == .base);
+
+    _ = try ops.unkeep(m.ctx, &index, m.clone, ".envrc", .{});
+    _ = try expectItem(try m.reconcile(), ".envrc", .released_local);
+    try testing.expectEqualStrings("env", try m.read(".envrc"));
+    try testing.expect(try bm.read(a, c.common_dir, c.worktree, ".envrc", try bm.treeId(a, c.git_dir, false)) == .absent);
+    try testing.expectEqual(@as(?@import("forms.zig").Form, null), (try @import("forms.zig").read(a, c.common_dir)).of(".envrc"));
+}
+
+test "copies: --take-aside on a copy writes the entry to the kept copy and the working tree" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var sb = try testutil.Sandbox.init(testing.allocator);
+    defer sb.deinit();
+    var w = try World.init(a, &sb, 1);
+    const m = w.m(0);
+    m.ctx.kept_form = .copy;
+
+    try m.write(".envrc", "old");
+    _ = try m.keep(".envrc");
+    try m.write(".envrc", "new");
+    const pushed = try m.reconcile();
+    const old_entry = (try expectItem(pushed, ".envrc", .copy_pushed)).entry.?;
+
+    const index = try store.loadIndex(a, m.ctx.layout);
+    const got = try ops.takeAside(m.ctx, &index, old_entry, m.clone);
+    try testing.expect(got.local_entry != null);
+    try testing.expect(got.unsettled == null);
+    try testing.expectEqualStrings("old", try m.read(".envrc"));
+    try testing.expectEqualStrings("old", try content.readSmall(a, try m.keptPath(".envrc")));
+    _ = try expectItem(try m.reconcile(), ".envrc", .ok);
+}
+
+test "copies: a link inside a copied directory is left where it is and leaves the copy settled; a .gitignore member crosses as any file" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var sb = try testutil.Sandbox.init(testing.allocator);
+    defer sb.deinit();
+    var w = try World.init(a, &sb, 1);
+    const m = w.m(0);
+    m.ctx.kept_form = .copy;
+
+    try m.write(".idea/workspace.xml", "<x/>");
+    _ = try m.keep(".idea");
+    try std.Io.Dir.cwd().symLink(io(), "workspace.xml", try m.path(".idea/ln"), .{});
+    try m.write(".idea/.gitignore", "/shelf/\n");
+    const r = try m.reconcile();
+    try testing.expectEqual(@as(usize, 0), r.unsettledCount());
+    try testing.expectEqual(@import("copy.zig").Outcome.copy_pushed, (try copyMember(r, ".idea", ".gitignore")).outcome);
+    try testing.expectEqual(@import("copy.zig").Outcome.copy_member_skipped, (try copyMember(r, ".idea", "ln")).outcome);
+    try testing.expectEqualStrings("/shelf/\n", try content.readSmall(a, try m.keptPath(".idea/.gitignore")));
+    try testing.expectEqual(content.Entry.absent, try content.entryAt(try m.keptPath(".idea/ln")));
+    try testing.expectEqual(@as(usize, 0), (try m.reconcile()).unsettledCount());
+}
+
+test "copies: two copies pushing from one base end with the later delivery kept, and the other copy pulling it with its own version in aside" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var sb = try testutil.Sandbox.init(testing.allocator);
+    defer sb.deinit();
+    var w = try World.init(a, &sb, 2);
+    const ma = w.m(0);
+    const mb = w.m(1);
+    ma.ctx.kept_form = .copy;
+    mb.ctx.kept_form = .copy;
+
+    try ma.write(".envrc", "v1");
+    _ = try ma.keep(".envrc");
+    try w.deliver(0, 1);
+    _ = try mb.reconcile();
+
+    try ma.write(".envrc", "from a");
+    try mb.write(".envrc", "from b");
+    _ = try expectItem(try ma.reconcile(), ".envrc", .copy_pushed);
+    _ = try expectItem(try mb.reconcile(), ".envrc", .copy_pushed);
+    try w.deliver(1, 0);
+    const lost = try ma.reconcile();
+    const item = try expectItem(lost, ".envrc", .copy_push_replaced);
+    try testing.expectEqualStrings("from b", try ma.read(".envrc"));
+    try testing.expect(item.entry != null);
+    const held = try aside.readManifest(a, ma.ctx.layout, item.entry.?);
+    try testing.expect(held != null);
 }

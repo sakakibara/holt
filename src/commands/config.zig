@@ -34,8 +34,8 @@ pub const command: app.Command = .{
     .group = .system,
     .details =
     \\With no argument, prints synced_root, code_root, hub_root, the active
-    \\backend, and the config file path. On a broken config, prints the
-    \\path and the diagnostic instead of aborting.
+    \\backend, the config file path, and kept.form. On a broken config,
+    \\prints the path and the diagnostic instead of aborting.
     \\
     \\"edit" opens the config file in $EDITOR, even when it is broken.
     \\
@@ -83,6 +83,7 @@ fn runShow(ctx: *app.Ctx) anyerror!u8 {
         try ctx.out.writeAll("backend = (direct synced_root)\n");
     }
     try ctx.out.print("config file = {s}\n", .{path});
+    try ctx.out.print("kept.form = {s}\n", .{@tagName(cfg.kept_form)});
     return 0;
 }
 
@@ -146,6 +147,7 @@ test "run: with no argument, prints the three roots, the active backend, and the
     try testing.expect(std.mem.find(u8, got.out, hub_root) != null);
     try testing.expect(std.mem.find(u8, got.out, "backend = dropbox") != null);
     try testing.expect(std.mem.find(u8, got.out, path) != null);
+    try testing.expect(std.mem.find(u8, got.out, "\nkept.form = link\n") != null);
 }
 
 test "run: each root line stays `<key> = <absolute>`, parseable by an hir copied from an older holt" {

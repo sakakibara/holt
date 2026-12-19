@@ -145,9 +145,9 @@ fn syncKept(ctx: *app.Ctx, dry_run: bool) !bool {
 fn keptSummary(alloc: std.mem.Allocator, s: kept_hooks.Summary, dry_run: bool, repos: usize) !?[]const u8 {
     const Count = struct { n: usize, what: []const u8 };
     const counts: []const Count = if (dry_run)
-        &.{ .{ .n = s.linked, .what = "to link" }, .{ .n = s.retargeted, .what = "to retarget" }, .{ .n = s.auto_kept, .what = "to keep automatically" }, .{ .n = s.unsettled, .what = "unsettled" } }
+        &.{ .{ .n = s.linked, .what = "to link" }, .{ .n = s.retargeted, .what = "to retarget" }, .{ .n = s.copied, .what = "to copy" }, .{ .n = s.synced, .what = "to sync" }, .{ .n = s.auto_kept, .what = "to keep automatically" }, .{ .n = s.unsettled, .what = "unsettled" } }
     else
-        &.{ .{ .n = s.linked, .what = "linked" }, .{ .n = s.retargeted, .what = "retargeted" }, .{ .n = s.auto_kept, .what = "kept automatically" }, .{ .n = s.unsettled, .what = "unsettled" } };
+        &.{ .{ .n = s.linked, .what = "linked" }, .{ .n = s.retargeted, .what = "retargeted" }, .{ .n = s.copied, .what = "copied" }, .{ .n = s.synced, .what = "synced" }, .{ .n = s.auto_kept, .what = "kept automatically" }, .{ .n = s.unsettled, .what = "unsettled" } };
     var aw: std.Io.Writer.Allocating = .init(alloc);
     for (counts) |c| {
         if (c.n == 0) continue;
@@ -1273,4 +1273,51 @@ test "run: a temporary holt cannot settle names its aside entry and the commands
     const rm = if (ui.native_shell == .posix) "rm -rf " else "Remove-Item -Recurse -Force -LiteralPath ";
     try testing.expect(std.mem.find(u8, got.out, try arena.print(", or {s}{s}\n", .{ rm, tp })) != null);
     try testing.expect(std.mem.find(u8, got.out, "status") == null);
+}
+
+test "run: with [kept] form = copy, turns links into copies, then sends local edits to the kept copy and counts both" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sb = try testutil.Sandbox.init(testing.allocator);
+    defer sb.deinit();
+    var k = try keptBed(arena, &sb);
+    defer k.bed.deinit();
+    const bed = &k.bed;
+    bed.ws.cfg.kept_form = .copy;
+
+    const got = try testutil.runCmd(arena, command.run, bed.ws, &.{});
+    try testing.expectEqual(@as(u8, 0), got.code);
+    const notes = try std.Io.Dir.path.join(arena, &.{ k.clone, "notes.txt" });
+    try testing.expectEqual(kept.content.Entry.file, try kept.content.entryAt(notes));
+    try testing.expect(hasText(got.out, try arena.print("copied {s} in place of holt's link\n", .{try bed.shown(notes)})));
+    try testing.expect(hasText(got.out, "copied"));
+
+    try std.Io.Dir.cwd().writeFile(fsutil.io(), .{ .sub_path = notes, .data = "edited" });
+    const again = try testutil.runCmd(arena, command.run, bed.ws, &.{});
+    try testing.expectEqual(@as(u8, 0), again.code);
+    try testing.expect(hasText(again.out, try arena.print("sent {s}; what it replaced is in aside entry ", .{try bed.shown(notes)})));
+    try testing.expect(hasText(again.out, "kept files: 2 synced in 1 repo\n"));
+    try testing.expect(!hasText(again.out, "not linked"));
+}
+
+test "run: a copied directory with a file changed on both sides names that file, with the takes" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sb = try testutil.Sandbox.init(testing.allocator);
+    defer sb.deinit();
+    var k = try keptBed(arena, &sb);
+    defer k.bed.deinit();
+    const bed = &k.bed;
+    bed.ws.cfg.kept_form = .copy;
+    _ = try testutil.runCmd(arena, command.run, bed.ws, &.{});
+
+    const local = try std.Io.Dir.path.join(arena, &.{ k.clone, ".superpowers", "plan.md" });
+    try std.Io.Dir.cwd().writeFile(fsutil.io(), .{ .sub_path = local, .data = "local" });
+    const kp = try std.Io.Dir.path.join(arena, &.{ bed.ws.cfg.synced_root, "kept", "github.com", "acme", "widget", ".superpowers", "plan.md" });
+    try std.Io.Dir.cwd().writeFile(fsutil.io(), .{ .sub_path = kp, .data = "kept" });
+    const got = try testutil.runCmd(arena, command.run, bed.ws, &.{});
+    try testing.expectEqual(@as(u8, 1), got.code);
+    try testing.expect(hasText(got.out, try arena.print("not synced: {s}: copy_conflict - run: holt keep --take-local ", .{try bed.shown(local)})));
 }
