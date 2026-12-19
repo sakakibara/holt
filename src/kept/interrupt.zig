@@ -23,6 +23,12 @@ pub const Point = enum {
     link_created,
     /// `stage`: the copy is in staging, not yet verified.
     stage_copied,
+    /// A pull into a copy: the kept file is in the path's temporary, not
+    /// yet renamed into place.
+    copy_pull_temp,
+    /// A push from a copy: the local file is staged, not yet renamed into
+    /// the kept copy.
+    copy_push_staged,
     /// `placeNew`: the kept parents exist, the copy not yet moved in.
     place_parents,
     /// `setAside`: the data is copied, the manifest not yet written.

@@ -4273,6 +4273,7 @@ pub fn keptCtx(ctx: *app.Ctx) !kept.Ctx {
         .layout = .{ .synced_root = ws.cfg.synced_root },
         .code_root = ws.cfg.code_root,
         .machine_id = try kept.machine.load(ctx.alloc, env),
+        .kept_form = ws.cfg.kept_form,
         .retired_notice = util.retiredNotice(ctx),
     };
 }
@@ -4508,7 +4509,7 @@ fn evaluate(ctx: *app.Ctx, p: *Prepared, answers: ?*Answers) !?[]const u8 {
 
     var unsettled: std.ArrayList(Unsettled) = .empty;
     for (report.items) |item| {
-        if (!item.unsettled) continue;
+        if (!item.unsettled and !item.unsent()) continue;
         const tree = item.worktree orelse c.worktree;
         if (p.scope == .worktree and !std.mem.eql(u8, tree, c.worktree)) continue;
         if (reported(cands.items, nested.items, tree, item.rel)) continue;
@@ -4737,7 +4738,7 @@ pub const Fixture = struct {
         const ws = try testutil.testWorkspace(a, sb.root);
         try fsutil.ensureDir(ws.cfg.synced_root);
         const env = app.envOf_current();
-        const kctx: kept.Ctx = .{ .alloc = a, .env = env, .layout = .{ .synced_root = ws.cfg.synced_root }, .code_root = ws.cfg.code_root, .machine_id = try kept.machine.load(a, env) };
+        const kctx: kept.Ctx = .{ .alloc = a, .env = env, .layout = .{ .synced_root = ws.cfg.synced_root }, .code_root = ws.cfg.code_root, .machine_id = try kept.machine.load(a, env), .kept_form = ws.cfg.kept_form };
         if (with_store) _ = try kept.patterns.createStore(a, kctx.layout);
         const bare_owned = try testutil.makeBareRepo(sb, "origin.git");
         defer sb.alloc.free(bare_owned);
@@ -12101,4 +12102,28 @@ test "worktree -r: a worktree path under a file is refused, even with --force, n
         return error.TestUnexpectedResult;
     }
     try testing.expect(!fsutil.exists(m.record));
+}
+
+test "repo remove --clone: a copy holding a change not yet sent to the kept copy sends it before the clone is deleted" {
+    try skipWithoutLinks();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var sb = try testutil.Sandbox.init(testing.allocator);
+    defer sb.deinit();
+    const state = try testutil.stateScope(a, sb.root);
+    defer state.restore();
+    const f = try Fixture.init(a, &sb, true);
+
+    try f.write(f.clone, ".env.kept", "kept secret");
+    try f.keep(f.clone, ".env.kept");
+    try kept.forms.set(a, try std.Io.Dir.path.join(a, &.{ f.clone, ".git" }), ".env.kept", .copy);
+    const index = try kept.store.loadIndex(a, f.kctx.layout);
+    _ = try kept.reconcile.reconcile(f.kctx, &index, f.clone, .apply);
+    try testing.expectEqual(kept.content.Entry.file, try kept.content.entryAt(try f.path(".env.kept")));
+    try f.write(f.clone, ".env.kept", "edited, not yet synced");
+
+    const got = try f.run(repo_cmd.remove_command.run, &.{ Fixture.key, "--clone", "--yes" });
+    try testing.expectEqual(@as(u8, 0), got.code);
+    try testing.expectEqualStrings("edited, not yet synced", try kept.content.readSmall(a, try f.kctx.layout.copyPath(a, Fixture.key, ".env.kept")));
 }

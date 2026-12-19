@@ -18,6 +18,10 @@ const place = @import("place.zig");
 const sweep_mod = @import("sweep.zig");
 const ctx_mod = @import("ctx.zig");
 const machine = @import("machine.zig");
+const forms = @import("forms.zig");
+const copy = @import("copy.zig");
+const copied = @import("copied.zig");
+const base_mod = @import("base.zig");
 const testing = std.testing;
 
 const io = fsutil.io;
@@ -246,6 +250,37 @@ pub const Outcome = enum {
     /// that holt holds nowhere else; set aside when the store can take it.
     /// For a temporary beside the path, the detail is the temporary.
     stopped,
+    /// 7 or 8, for a path held as a copy (`forms`): holt's link was
+    /// replaced by a verified copy of the kept copy.
+    copy_made,
+    /// 5, or a member: the local copy was missing and was written from the
+    /// kept copy.
+    copy_restored,
+    /// A copy: the kept copy changed since the base, so it was written to
+    /// the working tree, the local file set aside first (`entry`).
+    copy_pulled,
+    /// A copy: as `copy_pulled`, after this working tree's own last push;
+    /// the content that push left is in aside (`entry`).
+    copy_push_replaced,
+    /// A copy: the local copy changed since the base, so it was written to
+    /// the kept copy, the kept file set aside first (`entry`).
+    copy_pushed,
+    /// A copy's member removed locally was removed from the kept copy,
+    /// set aside first (`entry`).
+    copy_deleted_kept,
+    /// A copy's member removed from the kept copy was removed locally, set
+    /// aside first (`entry`).
+    copy_deleted_local,
+    /// A copy whose sides both changed, or that holt cannot settle; nothing
+    /// moved. The detail says why when it is not a plain conflict.
+    copy_conflict,
+    /// A copy whose kept directory is being replaced: nothing is deleted or
+    /// pushed until it holds what a fact names.
+    copy_kept_changing,
+    /// A new local member of a copy whose name holt may not keep.
+    copy_member_refused,
+    /// A local member of a copy that is not a regular file; left alone.
+    copy_member_skipped,
 };
 
 pub const Item = struct {
@@ -288,6 +323,20 @@ pub const Item = struct {
     /// For `invalid`: why the path cannot be kept, when a `paths.Invalid`
     /// says it.
     invalid: ?paths.Invalid = null,
+    /// For a path held as a copy: what happened to each of its files.
+    members: []const copied.Member = &.{},
+    /// Whether the path is held as a copy here (`forms`).
+    copy: bool = false,
+
+    /// Whether the path, held as a copy, has local content the kept copy
+    /// lacks: a change the next exchange would send, which deleting the
+    /// working tree would lose.
+    pub fn unsent(i: Item) bool {
+        if (!i.copy) return false;
+        if (i.outcome == .copy_pushed and !i.done) return true;
+        for (i.members) |m| if (m.outcome == .copy_pushed and !m.done) return true;
+        return false;
+    }
 };
 
 /// Why a working tree could not be evaluated. Every stop but `none` lists
@@ -388,6 +437,8 @@ const Run = struct {
     promoted: ?store.KeyState,
     /// The clone's visited paths and block as reconcile found them.
     scope: Scope,
+    /// The clone's per-path form choices (`forms`).
+    choices: forms.Choices,
     /// Whether this machine can create links, once probed.
     can_link: ?bool = null,
     /// Whether the key's directory and every working tree could be read
@@ -651,6 +702,8 @@ const Run = struct {
             .holt => return r.add(refusedItem(rel, 8, rel)),
             else => {},
         };
+        if (try r.formOf(rel, kind) == .copy) return r.stateCopy(rel, cp, kc_path, kc, kind, side, facts);
+        if (r.repairs()) try base_mod.remove(a, r.c.common_dir, r.c.worktree, rel);
         switch (side) {
             .absent => try r.stateLink(rel, cp, kc_path, kc, kind),
             .right => try r.add(.{ .rel = rel, .state = 7, .outcome = .ok, .unsettled = false }),
@@ -752,6 +805,7 @@ const Run = struct {
 
     fn stateReleased(r: *Run, rel: []const u8, cp: []const u8, kc_path: []const u8, side: link.Side) !void {
         const a = r.a;
+        try r.forgetCopy(rel);
         var raw = switch (side) {
             .absent => return,
             .local => return r.add(.{ .rel = rel, .state = 3, .outcome = .released_local, .unsettled = false }),
@@ -982,6 +1036,141 @@ const Run = struct {
             },
             .foreign => unreachable,
         }
+    }
+
+    /// Outside `plan`, drops what holding `rel` as a copy left in the
+    /// clone once the path is no longer kept: this working tree's base and
+    /// the clone's choice for it.
+    fn forgetCopy(r: *Run, rel: []const u8) !void {
+        if (!r.repairs()) return;
+        try base_mod.remove(r.a, r.c.common_dir, r.c.worktree, rel);
+        if (r.choices.of(rel) != null) try forms.set(r.a, r.c.common_dir, rel, null);
+    }
+
+    /// The form `rel` takes in this working tree (`forms.resolve`).
+    fn formOf(r: *Run, rel: []const u8, kind: content.Kind) !forms.Form {
+        if ((r.choices.of(rel) orelse r.ctx.kept_form) == .copy) return .copy;
+        return if (try r.linkable(kind)) .link else .copy;
+    }
+
+    /// States 5, 7, 8, and 10 for a path held as a copy: the local copy is
+    /// exchanged with the kept copy (`copied.exchange`). The path's
+    /// temporary gets its block line first; holt's link elsewhere is
+    /// replaced only once its old target is held, as state 8 requires.
+    fn stateCopy(r: *Run, rel: []const u8, cp: []const u8, kc_path: []const u8, kc: KeptSide, kind: content.Kind, side: link.Side, facts: []const store.Fact) !void {
+        const a = r.a;
+        const first = r.items.items.len;
+        defer for (r.items.items[first..]) |*i| {
+            i.copy = true;
+        };
+        const state: u8 = switch (side) {
+            .absent => 5,
+            .right => 7,
+            .holt => 8,
+            .local => 10,
+            .foreign => unreachable,
+        };
+        if (!try r.sparse.includes(a, r.c.worktree, rel, kind)) {
+            return r.add(.{ .rel = rel, .state = state, .outcome = .outside_sparse, .unsettled = false });
+        }
+        if (kc == .placeholder) return r.add(.{ .rel = rel, .state = state, .outcome = .online_only, .unsettled = true });
+        const local: copied.Local = switch (side) {
+            .absent => .absent,
+            .right => |raw| .{ .link = raw },
+            .holt => |raw| blk: {
+                if (!try r.oldHeld(rel, cp, raw, kc_path)) return;
+                break :blk .{ .link = raw };
+            },
+            .local => |e| switch (e) {
+                .file => .{ .content = .file },
+                .dir => .{ .content = .dir },
+                else => return r.add(.{ .rel = rel, .state = 10, .outcome = .local_not_regular, .unsettled = true }),
+            },
+            .foreign => unreachable,
+        };
+        const level: copied.Level = switch (r.mode) {
+            .plan => .plan,
+            .fix => .fix,
+            .apply => .apply,
+        };
+        if (level != .plan) {
+            const temp = try paths.tempRel(a, rel);
+            try r.addLines(&.{}, &.{temp});
+            if (r.lineRefused(temp)) return r.add(refusedItem(rel, state, temp));
+        }
+        const res = copied.exchange(.{
+            .ctx = r.ctx,
+            .tree = r.tree,
+            .rel = rel,
+            .kind = kind,
+            .local = local,
+            .level = level,
+            .nonce = try base_mod.treeId(a, r.c.git_dir, level != .plan),
+            .fold = r.fold,
+            .ignore_case = try r.scope.ignoresCase(r.c.worktree),
+            .facts = try r.liveFacts(facts),
+        }) catch |err| switch (err) {
+            error.OutOfMemory, error.Interrupted => return err,
+            else => return r.add(.{ .rel = rel, .state = state, .outcome = .failed, .unsettled = true, .detail = @errorName(err) }),
+        };
+        var item: Item = .{
+            .rel = rel,
+            .state = state,
+            .outcome = copyOutcome(res.outcome),
+            .unsettled = res.unsettled,
+            .done = res.done,
+            .detail = res.detail,
+            .members = res.members,
+        };
+        for (res.members) |m| if (m.entry) |e| {
+            item.entry = e;
+            break;
+        };
+        try r.add(item);
+    }
+
+    /// Whether the old target of holt's link at `cp` (raw target `raw`),
+    /// which points outside the current kept copy, is held: absent, equal
+    /// to the kept copy, or set aside now (only in `apply`). Otherwise the
+    /// path is reported as state 8 reports it, and false returned.
+    fn oldHeld(r: *Run, rel: []const u8, cp: []const u8, raw: []const u8, kc_path: []const u8) !bool {
+        const a = r.a;
+        const old = try link.resolveTarget(a, cp, raw);
+        const oe = content.entryAt(old) catch |err| {
+            try r.add(.{ .rel = rel, .state = 8, .outcome = .old_unreadable, .unsettled = true, .detail = @errorName(err) });
+            return false;
+        };
+        switch (oe) {
+            .absent => {
+                if (!fsutil.hasIcloudPlaceholder(a, old)) return true;
+                try r.add(.{ .rel = rel, .state = 8, .outcome = .old_unreadable, .unsettled = true, .detail = "online-only" });
+                return false;
+            },
+            .symlink, .other => {
+                try r.add(.{ .rel = rel, .state = 8, .outcome = .old_unreadable, .unsettled = true, .detail = "not a regular file or directory" });
+                return false;
+            },
+            .file, .dir => {},
+        }
+        const ho = content.hashPath(a, old) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => {
+                try r.add(.{ .rel = rel, .state = 8, .outcome = .old_unreadable, .unsettled = true, .detail = if (err == error.OnlineOnly) "online-only" else @errorName(err) });
+                return false;
+            },
+        };
+        if (try place.hashOrNull(a, kc_path)) |hk| if (place.equalHash(ho, hk)) return true;
+        var item: Item = .{ .rel = rel, .state = 8, .outcome = .old_differs, .unsettled = true };
+        if (!r.acts()) {
+            try r.add(item);
+            return false;
+        }
+        try r.setAside(&item, rel, old, .old_location);
+        if (item.outcome == .aside_failed) {
+            try r.add(item);
+            return false;
+        }
+        return true;
     }
 
     fn stateLink(r: *Run, rel: []const u8, cp: []const u8, kc_path: []const u8, kc: KeptSide, kind: content.Kind) !void {
@@ -1398,6 +1587,14 @@ const Run = struct {
     }
 };
 
+fn copyOutcome(o: copy.Outcome) Outcome {
+    return switch (o) {
+        .ok => .ok,
+        .online_only => .online_only,
+        inline else => |t| @field(Outcome, @tagName(t)),
+    };
+}
+
 /// How a place the block hides that is never copied is reported.
 fn whyOutcome(why: sweep_mod.Why) Outcome {
     return switch (why) {
@@ -1697,6 +1894,7 @@ pub fn reconcileHeld(ctx: Ctx, index: *const store.KeyIndex, path: []const u8, m
         .index = index,
         .tree = .{ .ctx = ctx, .c = c, .key = rk, .chain = scope.chain, .roots = scope.roots },
         .scope = scope,
+        .choices = try forms.read(a, c.common_dir),
         .pending = scope.pending,
         .tracked = how_tracked,
         .tracked_rels = valid.items,
@@ -1729,6 +1927,11 @@ pub fn reconcileHeld(ctx: Ctx, index: *const store.KeyIndex, path: []const u8, m
     };
 
     try run.clearProbes();
+    if (mode != .plan and run.store_whole) {
+        var live: std.ArrayList([]const u8) = .empty;
+        for (trees) |t| try live.append(a, t.path);
+        try base_mod.prune(a, c.common_dir, live.items, c.worktree, valid_kept.items);
+    }
     if (mode != .plan) {
         const now = try block.read(a, c.common_dir);
         var kept_lines: std.ArrayList([]const u8) = .empty;

@@ -412,6 +412,7 @@ pub const Scope = struct {
                 }
                 const kept_rel: ?[]const u8 = if (is_temp) owner else if (line) |l| l.path else null;
                 if (kept_rel) |k| if (try s.identical(at, k)) return null;
+                if (!is_temp) if (line) |l| if (std.mem.eql(u8, l.path, u.at) and try base_mod.holds(a, s.c.common_dir, tree, u.at, at)) return null;
             },
             .other => f.why = .not_copyable,
         }
@@ -655,6 +656,7 @@ pub fn sortedUnique(alloc: std.mem.Allocator, lists: []const []const []const u8)
     return out.items[0..n];
 }
 
+const base_mod = @import("base.zig");
 const testing = std.testing;
 
 test "group: a place goes to the outermost line it is at or below, by bytes, then as git folds names; a directory above lines is dropped only when git listed something below it" {

@@ -23,6 +23,7 @@ pub fn keptCtx(ctx: *app.Ctx) !kept.Ctx {
         .layout = .{ .synced_root = ws.cfg.synced_root },
         .code_root = ws.cfg.code_root,
         .machine_id = try kept.machine.load(ctx.alloc, env),
+        .kept_form = ws.cfg.kept_form,
         .retired_notice = retiredNotice(ctx),
     };
 }
@@ -420,6 +421,13 @@ pub fn reconcileAndShow(ctx: *app.Ctx, k: kept.Ctx, worktree: []const u8, rels: 
     for (report.items) |item| {
         if (item.worktree != null or !kept.paths.contains(rels, item.rel)) continue;
         const at = try fsutil.joinSlashy(alloc, worktree, item.rel);
+        if (item.copy and !item.unsettled) {
+            switch (item.outcome) {
+                .copy_made, .copy_restored => try ctx.out.print("copied {s}\n", .{try show(ctx, at)}),
+                else => try ctx.out.print("{s} is a copy in step with the kept copy\n", .{try show(ctx, at)}),
+            }
+            continue;
+        }
         switch (item.outcome) {
             .linked, .relinked, .ok, .retargeted => try ctx.out.print("linked {s}\n", .{try show(ctx, at)}),
             .released_converted => try ctx.out.print("released {s}: it is a regular copy now\n", .{try show(ctx, at)}),

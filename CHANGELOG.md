@@ -6,6 +6,30 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- A kept path can be held in a working tree as regular files, a copy,
+  instead of a link: `holt keep --copy <path>` keeps a path that way or turns
+  its link into a copy, and `holt keep --link <path>` turns it back. Each
+  `holt sync` then exchanges changes between the copy and the kept copy.
+  Whatever it replaces or removes is set aside first. A file changed on both
+  sides is reported for `--take-local` or `--take-kept` to settle. The
+  choice is per clone. The config's new `[kept] form = "link" | "copy"`
+  sets the form of every path without one. An older holt refuses a config
+  that sets `[kept] form`, so upgrade every machine that reads the config
+  first.
+- On a machine that cannot create symlinks (Windows without Developer
+  Mode), holt now holds every kept path as a copy. `holt keep` keeps the
+  path instead of refusing. `holt sync`, `holt restore`, and `holt doctor
+  --fix` write copies of kept paths that they used to leave unlinked. Those
+  paths now appear in `copies_not_synced` until synced rather than in
+  `not_linked`.
+- `holt doctor` checks `kept copies in sync`. `holt status` reports copies
+  not synced, and `holt status --json` adds `copies_not_synced`. `holt info
+  --json` gives a copy the state `copy` or `copy_not_synced`. `holt sync`
+  counts copies made and synced, and `holt restore` prints `copied N kept
+  paths`. `holt config` prints `kept.form`.
+
 ## [0.11.0] - 2026-11-16
 
 ### Changed
