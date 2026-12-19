@@ -313,6 +313,12 @@ fn renderKept(ctx: *app.Ctx, ws: *const workspace.Workspace, r: *const doctor_ke
     for (r.failures) |f| try w.print("  {s}: could not check: {s}\n", .{ try util.q(ctx, f.path), f.detail });
     if (r.old_root) |old| try w.print("  kept/ is at {s}: copy it to {s}\n", .{ try util.q(ctx, old), try util.q(ctx, synced) });
 
+    try passFail(w, color_enabled, "kept copies in sync", r.copiesOk());
+    for (r.copies) |p| {
+        const h = try kept_hints.forItem(ctx, p.tree, p.key, synced, p.item);
+        try w.print("  {s}: {s}\n", .{ try util.q(ctx, try kept_hints.placeOf(a, p.tree, p.item)), try kept_hints.render(a, h) });
+    }
+
     try passFail(w, color_enabled, "kept store valid", r.storeOk());
     const layout: @import("../kept.zig").store.Layout = .{ .synced_root = synced };
     for (r.invalid) |i| try w.print("  {s}: not a valid kept path ({s}); it is never linked\n", .{ try util.q(ctx, try layout.copyPath(a, i.key, i.rel)), i.reason });
@@ -1466,7 +1472,7 @@ test "run: without kept/ and with no clone holding kept-file links, the kept che
 
     const got = try testutil.runCmd(arena, command.run, w.ws, &.{});
     try testing.expectEqual(@as(u8, 0), got.code);
-    try testing.expect(has(got.out, "kept files linked: PASS\nkept store valid: PASS\ntracked kept path: PASS\n"));
+    try testing.expect(has(got.out, "kept files linked: PASS\nkept copies in sync: PASS\nkept store valid: PASS\ntracked kept path: PASS\n"));
     try testing.expect(!has(got.out, "note: "));
     try testing.expect(!fsutil.exists(try std.Io.Dir.path.join(arena, &.{ sb.root, "state" })));
 }
@@ -2008,4 +2014,21 @@ test "statusLine: the kept phase names the kept key or clone it checks" {
     const arena = arena_state.allocator();
     try testing.expectEqualStrings("holt: doctor: checking kept files (12s)", try statusLine(arena, try lineEnv(arena), .kept, 0, "", "/synced", 80, .fromSeconds(12)));
     try testing.expectEqualStrings("holt: doctor: checking kept files, now kept/github.com/acme/w (12s)", try statusLine(arena, try lineEnv(arena), .kept, 3, "/synced/kept/github.com/acme/w", "/synced", 80, .fromSeconds(12)));
+}
+
+test "run: a kept path held as a copy that is out of step fails kept copies in sync, not kept files linked, with the hint" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sb = try testutil.Sandbox.init(testing.allocator);
+    defer sb.deinit();
+    var w = try kept_cmd.TestWorld.init(arena, &sb, true);
+    defer w.deinit();
+    try w.keep(arena, ".envrc", "env\n");
+    try @import("../kept.zig").forms.set(arena, try std.Io.Dir.path.join(arena, &.{ w.clone, ".git" }), ".envrc", .copy);
+
+    const got = try testutil.runCmd(arena, command.run, w.ws, &.{});
+    try testing.expect(has(got.out, "kept files linked: PASS\n"));
+    try testing.expect(has(got.out, "kept copies in sync: FAIL\n"));
+    try testing.expect(has(got.out, "sync replaces the link with a copy"));
 }

@@ -203,6 +203,15 @@ fn fileId(alloc: std.mem.Allocator, path: []const u8) !?FileId {
     return .{ .dev = 0, .ino = @intCast(st.inode) };
 }
 
+/// The identity of the object at `path`, not followed if it is a link, as
+/// text that compares equal only for the same object on the same device:
+/// null when absent, `error.IdentityUnknown` when it cannot be identified.
+pub fn identity(alloc: std.mem.Allocator, path: []const u8) !?[]const u8 {
+    const got = (try fileId(alloc, path)) orelse return null;
+    if (got.form == .unknown) return error.IdentityUnknown;
+    return try alloc.print("{s}:{x}:{x}", .{ @tagName(got.form), got.dev, got.ino });
+}
+
 /// The identity of the object at `path`, opened in the long-path form
 /// without following a link: the 128-bit file id and 64-bit volume serial
 /// where the filesystem has them, else the 64-bit index. Null when absent;

@@ -154,6 +154,7 @@ pub fn keptCtx(ctx: *app.Ctx) !kept.Ctx {
         .layout = .{ .synced_root = ws.cfg.synced_root },
         .code_root = ws.cfg.code_root,
         .machine_id = try kept.machine.load(ctx.alloc, env),
+        .kept_form = ws.cfg.kept_form,
         .retired_notice = util.retiredNotice(ctx),
     };
 }
@@ -205,6 +206,10 @@ const CloneRun = struct {
 pub const Summary = struct {
     linked: usize = 0,
     retargeted: usize = 0,
+    /// Kept paths a copy was made or restored for.
+    copied: usize = 0,
+    /// Kept paths held as copies that exchanged changes with the kept copy.
+    synced: usize = 0,
     auto_kept: usize = 0,
     unsettled: usize = 0,
     /// Repos in which something was linked or retargeted.
@@ -287,7 +292,7 @@ fn runOne(kc: kept.Ctx, index: *const kept.store.KeyIndex, opts: Options, target
         };
         const next = again.report orelse continue;
         var items: std.ArrayList(Item) = .empty;
-        for (prev.items) |i| if (i.done and isAction(i.outcome)) try items.append(a, i);
+        for (prev.items) |i| if (i.done and (i.copy or isAction(i.outcome))) try items.append(a, i);
         try items.appendSlice(a, next.items);
         var merged = next;
         merged.items = items.items;
@@ -323,7 +328,7 @@ const Renderer = struct {
     }
 
     fn counted(r: *const Renderer) usize {
-        return r.summary.linked + r.summary.retargeted + r.summary.auto_kept + r.summary.unsettled;
+        return r.summary.linked + r.summary.retargeted + r.summary.copied + r.summary.synced + r.summary.auto_kept + r.summary.unsettled;
     }
 
     fn dry(r: *Renderer) bool {
@@ -410,6 +415,7 @@ const Renderer = struct {
         const qp = try r.q(p);
         const w = r.w;
         if (it.unsettled) r.summary.unsettled += 1;
+        if (it.copy) return r.copyLines(c, tree, p, qp, it);
         switch (it.outcome) {
             .ok, .tracked, .outside_sparse, .released_local, .fold_unknown => return,
             .linked, .relinked => {
@@ -478,6 +484,50 @@ const Renderer = struct {
         try r.hintLine(c, tree, qp, it);
     }
 
+    /// The lines for a kept path held as a copy: the copy made or restored,
+    /// then each file brought in, sent, or removed, then the hint when the
+    /// copy is left unsettled.
+    fn copyLines(r: *Renderer, c: kept.clone.Clone, tree: []const u8, p: []const u8, qp: []const u8, it: Item) !void {
+        const a = r.ctx.alloc;
+        const w = r.w;
+        const plan = r.dry();
+        if ((it.outcome == .copy_made or it.outcome == .copy_restored) and (it.done or plan)) {
+            r.summary.copied += 1;
+            const how: []const u8 = if (it.outcome == .copy_made) " in place of holt's link" else "";
+            return w.print("{s} {s}{s}\n", .{ if (plan) "would copy" else "copied", qp, how });
+        }
+        var moved = false;
+        for (it.members) |m| {
+            if (!m.done and !plan) continue;
+            const verb: []const u8 = switch (m.outcome) {
+                .copy_pulled, .copy_push_replaced, .copy_restored => if (plan) "would bring in" else "brought in",
+                .copy_pushed => if (plan) "would send" else "sent",
+                .copy_deleted_kept => if (plan) "would remove from the kept copy" else "removed from the kept copy",
+                .copy_deleted_local => if (plan) "would remove" else "removed",
+                else => continue,
+            };
+            moved = true;
+            const mp = try r.q(if (m.path.len == 0) p else try fsutil.joinSlashy(a, p, m.path));
+            try w.print("{s} {s}", .{ verb, mp });
+            if (m.outcome == .copy_push_replaced) try w.writeAll(" (the kept copy changed after this working tree's last push)");
+            if (m.entry) |e| try w.print("; {s} in aside entry {s}", .{ if (plan) "what it replaces would be" else "what it replaced is", e });
+            try w.writeByte('\n');
+        }
+        if (moved) r.summary.synced += 1;
+        if (!it.unsettled) return;
+        var named = false;
+        for (it.members) |m| {
+            if (!m.unsettled or r.opts.actions_only) continue;
+            named = true;
+            const h = try kept_hints.forItem(r.ctx, tree, r.resolved orelse c.key, r.layout().synced_root, it);
+            const what = if (m.detail) |d| try a.print("{s} ({s})", .{ @tagName(m.outcome), d }) else @tagName(m.outcome);
+            try w.print("not synced: {s}: {s}", .{ try r.q(if (m.path.len == 0) p else try fsutil.joinSlashy(a, p, m.path)), what });
+            if (try kept_hints.runText(a, h)) |run_text| try w.print(" - {s}", .{run_text});
+            try w.writeByte('\n');
+        }
+        if (!named) try r.hintLine(c, tree, qp, it);
+    }
+
     /// The line for an item reconcile could not settle, with the hint every
     /// command gives for it (`kept_hints.forItem`); for a working tree that
     /// cannot be read, `tree` being that tree, weighed through the clone
@@ -488,7 +538,7 @@ const Renderer = struct {
         var of = it;
         if (it.outcome == .tree_unreadable and it.worktree == null) of.worktree = tree;
         const h = try kept_hints.forItem(r.ctx, if (it.outcome == .tree_unreadable) c.main else tree, r.resolved orelse c.key, r.layout().synced_root, of);
-        try r.w.print("not linked: {s}: {s}", .{ qp, h.what });
+        try r.w.print("{s}: {s}: {s}", .{ if (it.copy) "not synced" else "not linked", qp, h.what });
         if (it.entry) |e| if (it.outcome != .two_machines and it.outcome != .temp_stuck and it.outcome != .temp_stuck_local and it.outcome != .purged_pending and it.outcome != .purged_unrestorable and it.outcome != .purged_restored and it.outcome != .not_arrived) try r.w.print("; set aside in aside entry {s}", .{e});
         if (it.skipped.len > 0) try r.w.print("; {d} entries could not be copied", .{it.skipped.len});
         if (try kept_hints.runText(a, h)) |run_text| try r.w.print(" - {s}", .{run_text});
@@ -817,10 +867,12 @@ pub const KeptPath = struct {
     rel: []const u8,
     kind: []const u8,
     /// `linked` when holt's link to the kept copy is in place,
-    /// `not_linked` when `holt sync` would link it, `not_cloned` when the
-    /// repo has no clone here, and otherwise the reconcile outcome that
-    /// holds it (`kept.reconcile.Outcome`) or why reconcile stopped
-    /// (`kept.reconcile.Stop`).
+    /// `not_linked` when `holt sync` would link it, `copy` when the path is
+    /// held as a copy that matches the kept copy, `copy_not_synced` when
+    /// `holt sync` has changes to exchange or a conflict to report for it,
+    /// `not_cloned` when the repo has no clone here, and otherwise the
+    /// reconcile outcome that holds it (`kept.reconcile.Outcome`) or why
+    /// reconcile stopped (`kept.reconcile.Stop`).
     state: []const u8,
 };
 
@@ -859,6 +911,11 @@ fn stateIn(r: Report, rel: []const u8) []const u8 {
     if (r.stop != .none) return @tagName(r.stop);
     for (r.items) |i| {
         if (i.worktree != null or !std.mem.eql(u8, i.rel, rel)) continue;
+        if (i.copy) switch (i.outcome) {
+            .ok, .copy_member_skipped => return "copy",
+            .copy_made, .copy_restored, .copy_pulled, .copy_push_replaced, .copy_pushed, .copy_deleted_kept, .copy_deleted_local, .copy_conflict, .copy_kept_changing, .copy_member_refused => return "copy_not_synced",
+            else => {},
+        };
         return switch (i.outcome) {
             .ok => "linked",
             .linked, .relinked, .retargeted, .dangling_removed, .purged_link_removed, .purged_restored => "not_linked",
@@ -910,6 +967,7 @@ pub const TestBed = struct {
             .layout = .{ .synced_root = t.ws.cfg.synced_root },
             .code_root = t.ws.cfg.code_root,
             .machine_id = try kept.machine.load(t.a, env),
+            .kept_form = t.ws.cfg.kept_form,
         };
     }
 

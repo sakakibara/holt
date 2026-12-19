@@ -26,7 +26,14 @@ pub const Config = struct {
     /// Every `[backends.*]` defined in the file, for the setup/backends/
     /// backend/config commands.
     presets: []Preset,
+    /// `[kept] form`: how a kept path without a per-path choice is held in a
+    /// working tree.
+    kept_form: KeptForm = .link,
 };
+
+/// How a kept path is held in a working tree: a link to the kept copy, or
+/// regular files that reconcile exchanges with it.
+pub const KeptForm = enum { link, copy };
 
 pub const icloud_default_synced_root = "~/Library/Mobile Documents/com~apple~CloudDocs/workspace";
 
@@ -136,6 +143,7 @@ const Raw = struct {
         hub_root: []const u8 = "~/Projects",
     },
     backends: ?toml.Value = null,
+    kept: ?struct { form: ?[]const u8 = null } = null,
 };
 
 /// Parses `[backends]` into presets. Each entry must be a table with a
@@ -209,12 +217,21 @@ pub fn load(alloc: std.mem.Allocator, env: Env, path: []const u8, diag: ?*diagno
     try ensureDirOrAbsent(diag, alloc, shown, "code_root", code_root);
     try ensureDirOrAbsent(diag, alloc, shown, "hub_root", hub_root);
 
+    const kept_form: KeptForm = form: {
+        const raw_form = (raw.kept orelse break :form .link).form orelse break :form .link;
+        break :form std.meta.stringToEnum(KeptForm, raw_form) orelse {
+            if (diag) |d| d.set(alloc, "{s}: kept.form \"{s}\" must be \"link\" or \"copy\"", .{ shown, raw_form });
+            return error.InvalidKeptForm;
+        };
+    };
+
     return .{
         .backend = ws.backend,
         .synced_root = synced_root,
         .code_root = code_root,
         .hub_root = hub_root,
         .presets = presets,
+        .kept_form = kept_form,
     };
 }
 
@@ -383,6 +400,60 @@ test "load: a free-form backend name loads fine as long as its preset exists" {
     try testing.expectEqualStrings("myserver", cfg.backend.?);
     const home = try fsutil.expandTilde(arena, env, "~");
     try testing.expectEqualStrings(try std.Io.Dir.path.join(arena, &.{ home, "nas" }), cfg.synced_root);
+}
+
+test "load: kept.form defaults to link and reads copy or link from [kept]" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const env = try homeEnv(arena);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bare = try writeFixture(&tmp,
+        \\[workspace]
+        \\synced_root = "~/x"
+        \\
+    );
+    defer testing.allocator.free(bare);
+    try testing.expectEqual(KeptForm.link, (try load(arena, env, bare, null)).kept_form);
+
+    for ([_]struct { []const u8, KeptForm }{ .{ "copy", .copy }, .{ "link", .link } }) |case| {
+        const path = try writeFixture(&tmp, try arena.print(
+            \\[workspace]
+            \\synced_root = "~/x"
+            \\
+            \\[kept]
+            \\form = "{s}"
+            \\
+        , .{case[0]}));
+        defer testing.allocator.free(path);
+        try testing.expectEqual(case[1], (try load(arena, env, path, null)).kept_form);
+    }
+}
+
+test "load: an unknown kept.form errors InvalidKeptForm, naming the path and the value" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const env = try homeEnv(arena);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeFixture(&tmp,
+        \\[workspace]
+        \\synced_root = "~/x"
+        \\
+        \\[kept]
+        \\form = "hardlink"
+        \\
+    );
+    defer testing.allocator.free(path);
+
+    var d: diagnostic.Diagnostic = .{};
+    try testing.expectError(error.InvalidKeptForm, load(arena, env, path, &d));
+    try testing.expect(std.mem.find(u8, d.message, path) != null);
+    try testing.expect(std.mem.find(u8, d.message, "hardlink") != null);
 }
 
 test "load: a backend with no matching preset errors UnknownBackend, naming the path and the backend" {

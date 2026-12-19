@@ -305,7 +305,7 @@ fn checkClone(ctx: *app.Ctx, r: *Report, kctx_opt: ?kept.Ctx, index: *const kept
                 try r.fail(ctx, try runOf(ctx, h), "the kept files of {s} cannot be evaluated: {s}", .{ try util.show(ctx, tree), h.what });
             }
             for (report.items) |item| {
-                if (!item.unsettled) continue;
+                if (!item.unsettled and !item.unsent()) continue;
                 if (item.outcome == .tree_unreadable and paths_contains(unlisted_trees.items, item.worktree orelse tree)) continue;
                 const path = try fsutil.joinSlashy(a, item.worktree orelse tree, item.rel);
                 if (kept.paths.contains(reported.items, path)) continue;

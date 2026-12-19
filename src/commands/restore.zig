@@ -95,6 +95,7 @@ fn restoreKept(ctx: *app.Ctx, only: ?[]const project_mod.Project, jobs: ?usize) 
     const s = try kept_hooks.run(ctx, ctx.out, targets, .{ .candidates = if (only == null) .auto else .none, .jobs = jobs });
     const n = s.linked + s.retargeted;
     try ctx.out.print("linked {d} kept {s} in {d} {s}\n", .{ n, if (n == 1) "file" else "files", s.linked_repos, if (s.linked_repos == 1) "repo" else "repos" });
+    if (s.copied > 0) try ctx.out.print("copied {d} kept {s}\n", .{ s.copied, if (s.copied == 1) "path" else "paths" });
     if (only == null) {
         try kept_hooks.printOrphanKeys(ctx, ctx.out, s.keys);
         try kept_hooks.printCandidates(ctx.out, s);
