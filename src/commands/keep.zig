@@ -25,8 +25,8 @@ const testing = std.testing;
 const Spec = struct {
     review: cli.Flag(.{ .help = "walk the files not kept in the clone at <path> (default: the working directory's; at a hub root, its entries and member clones), asking what to do with each" }),
     all: cli.Flag(.{ .help = "with --review: every clone and hub root" }),
-    take_local: cli.Opt([]const u8, .{ .value_name = "path", .complete = app.cat(.kept_path), .help = "make the local content at <path> the kept copy, then link it" }),
-    take_kept: cli.Opt([]const u8, .{ .value_name = "path", .complete = app.cat(.kept_path), .help = "set the local content at <path> aside, then link the kept copy" }),
+    take_local: cli.Opt([]const u8, .{ .value_name = "path", .complete = app.cat(.kept_path), .help = "make the local content at <path> the kept copy, then link it (or, held as a copy, write it over the kept copy; <path> may be one file inside a copied directory)" }),
+    take_kept: cli.Opt([]const u8, .{ .value_name = "path", .complete = app.cat(.kept_path), .help = "set the local content at <path> aside, then link the kept copy (or, held as a copy, write the kept copy over it; <path> may be one file inside a copied directory)" }),
     take_aside: cli.Opt([]const u8, .{ .value_name = "entry", .complete = app.cat(.aside_entry), .help = "make an aside entry the kept copy of its path" }),
     prune_aside: cli.Flag(.{ .help = "remove the aside entries nothing still needs whose stamp and arrival here are both more than 30 days old, or the entries named (asks unless --yes)" }),
     older_than: cli.Opt(u32, .{ .value_name = "days", .help = "with --prune-aside: only entries older than <days> days" }),
@@ -419,7 +419,28 @@ fn take(ctx: *app.Ctx, raw: []const u8, which: Which, held: ?kept.Held) !u8 {
                     try ctx.err.print("holt: cannot {s} {s}: it is not kept (run: holt keep {s})\n", .{ verb, try util.show(ctx, r.abs), try util.q(ctx, r.abs) });
                 }
             },
-            error.FileNotFound => try ctx.err.print("holt: cannot {s} {s}: there is no local content there (run: holt sync to link it)\n", .{ verb, try util.show(ctx, r.abs) }),
+            error.FileNotFound => if (try insideKeptDir(k, &index, r.c, r.rel) != null) {
+                try ctx.err.print("holt: cannot {s} {s}: neither the copy nor the kept copy has a file there\n", .{ verb, try util.show(ctx, r.abs) });
+            } else try ctx.err.print("holt: cannot {s} {s}: there is no local content there (run: holt sync to link it)\n", .{ verb, try util.show(ctx, r.abs) }),
+            error.KeptChanging => try ctx.err.print("holt: cannot {s} {s}: its kept directory may be being replaced by another machine; run holt sync once it has arrived, then take it\n", .{ verb, try util.show(ctx, r.abs) }),
+            error.NotCopied => try ctx.err.print("holt: cannot {s} {s}: its directory is not held as a copy here yet (run: holt sync)\n", .{ verb, try util.show(ctx, r.abs) }),
+            error.CopyNotExchanged => try ctx.err.print("holt: cannot {s} {s}: its directory cannot be exchanged now (run holt sync to see why)\n", .{ verb, try util.show(ctx, r.abs) }),
+            error.LocalChanged, error.KeptChanged, error.CopyVerifyFailed => try ctx.err.print("holt: cannot {s} {s}: it changed while holt was writing it; nothing was lost, try again\n", .{ verb, try util.show(ctx, r.abs) }),
+            error.NotExchanged => try ctx.err.print("holt: cannot {s} {s}: holt does not exchange a file there (a directory, or a name holt leaves out of a copy)\n", .{ verb, try util.show(ctx, r.abs) }),
+            error.CopyWriteFailed => try ctx.err.print("holt: cannot {s} {s}: writing it failed; nothing was lost (run holt sync to see why)\n", .{ verb, try util.show(ctx, r.abs) }),
+            error.AccessDenied, error.NoSpaceLeft, error.ReadOnlyFileSystem => try ctx.err.print("holt: cannot {s} {s}: writing it failed ({s}); nothing was lost\n", .{ verb, try util.show(ctx, r.abs), switch (err) {
+                error.AccessDenied => "permission denied",
+                error.NoSpaceLeft => "no space left on the device",
+                else => "the filesystem is read-only",
+            } }),
+            error.KeptOnlineOnly, error.ParentNotDir, error.KeptMissing, error.KeptNotRegular => try ctx.err.print("holt: cannot {s} {s}: {s}\n", .{ verb, try util.show(ctx, r.abs), (try util.reason(ctx, err)) orelse @errorName(err) }),
+            error.Tracked => if (try insideKeptDir(k, &index, r.c, r.rel)) |dir| {
+                try ctx.err.print("holt: cannot {s} {s}: git tracks its kept directory {s} (run: holt sync to see it)\n", .{ verb, try util.show(ctx, r.abs), try util.show(ctx, dir.abs) });
+            } else try reportKeepError(ctx, k, &index, r.c, r.rel, r.abs, err, found),
+            error.Collision, error.NotRegular => if (try insideKeptDir(k, &index, r.c, r.rel)) |dir| {
+                const why = if (err == error.Collision) "two names on one side fold to it" else "one side holds a directory, link or unreadable entry there";
+                try ctx.err.print("holt: cannot {s} {s}: {s}; take the whole directory instead (run: holt keep {s} {s})\n", .{ verb, try util.show(ctx, r.abs), why, flag, try util.q(ctx, dir.abs) });
+            } else try reportKeepError(ctx, k, &index, r.c, r.rel, r.abs, err, found),
             error.KeptElsewhere => try util.refuseNotArrived(ctx, k, r.c, r.rel, verb, r.abs, try alloc.print("holt keep {s} {s}", .{ flag, try util.q(ctx, r.abs) })),
             else => try reportKeepError(ctx, k, &index, r.c, r.rel, r.abs, err, found),
         }
@@ -427,7 +448,22 @@ fn take(ctx: *app.Ctx, raw: []const u8, which: Which, held: ?kept.Held) !u8 {
     };
     switch (got.status) {
         .already_linked => try ctx.out.print("already linked: {s}\n", .{try util.show(ctx, r.abs)}),
-        .taken => {
+        .already_same => try ctx.out.print("the copy and the kept copy already hold the same {s}\n", .{try util.show(ctx, r.abs)}),
+        .taken => if (got.member != null) {
+            const shown = try util.show(ctx, r.abs);
+            if (which == .local) {
+                if (got.removed) {
+                    try ctx.out.print("removed {s} from the kept copy, as the local copy has no such file\n", .{shown});
+                } else try ctx.out.print("took the local copy of {s} as the kept copy\n", .{shown});
+                if (got.kept_entry) |e| try ctx.out.print("the kept file it {s} is in aside entry {s}\n", .{ if (got.removed) "removed" else "replaced", e });
+            } else {
+                if (got.removed) {
+                    try ctx.out.print("removed the local {s}, as the kept copy has no such file\n", .{shown});
+                } else try ctx.out.print("copied the kept copy of {s} over the local copy\n", .{shown});
+                if (got.local_entry) |e| try ctx.out.print("the local file it {s} is in aside entry {s}\n", .{ if (got.removed) "removed" else "replaced", e });
+            }
+            if (got.unsettled) |u| try ctx.err.print("holt: other files of the copy still differ from the kept copy ({s}); run holt sync to see where\n", .{@tagName(u.outcome)});
+        } else {
             const copy = got.form == .copy;
             if (which == .local) {
                 try ctx.out.print("took the local copy of {s} as the kept copy{s}\n", .{ try util.show(ctx, r.abs), if (copy) "" else ", and linked it" });
@@ -1736,6 +1772,39 @@ test "keep: a path in a linked worktree keeps under the clone's key" {
     const got = try f.run(&.{file});
     try testing.expectEqual(@as(u8, 0), got.code);
     try testing.expectEqualStrings("wt", try kept.content.readSmall(a, try f.keptPath(".env")));
+}
+
+test "keep --take-local and --take-kept on one file of a copied directory: say what moved, name what was set aside, and refuse a file neither side has" {
+    var f: Fx = undefined;
+    try fixture(&f);
+    defer f.deinit();
+    const a = f.a();
+    f.ws.cfg.kept_form = .copy;
+    try f.write(".claude/a.md", "a");
+    try f.write(".claude/b.md", "b");
+    _ = try f.run(&.{".claude"});
+    try f.write(".claude/a.md", "a local");
+    try std.Io.Dir.cwd().writeFile(fsutil.io(), .{ .sub_path = try f.keptPath(".claude/a.md"), .data = "a kept" });
+    try std.Io.Dir.cwd().deleteFile(fsutil.io(), try f.path(".claude/b.md"));
+    try std.Io.Dir.cwd().writeFile(fsutil.io(), .{ .sub_path = try f.keptPath(".claude/b.md"), .data = "b kept" });
+
+    const local = try f.run(&.{ "--take-local", ".claude/a.md" });
+    try testing.expectEqual(@as(u8, 0), local.code);
+    try expectContains(local.out, "took the local copy of ");
+    try expectContains(local.out, "the kept file it replaced is in aside entry ");
+    try testing.expectEqualStrings("a local", try kept.content.readSmall(a, try f.keptPath(".claude/a.md")));
+
+    const removed = try f.run(&.{ "--take-local", ".claude/b.md" });
+    try testing.expectEqual(@as(u8, 0), removed.code);
+    try expectContains(removed.out, "from the kept copy, as the local copy has no such file");
+    try expectContains(removed.out, "the kept file it removed is in aside entry ");
+    try testing.expectEqual(kept.content.Entry.absent, try kept.content.entryAt(try f.keptPath(".claude/b.md")));
+
+    const same = try f.run(&.{ "--take-kept", ".claude/a.md" });
+    try expectContains(same.out, "already hold the same");
+    const none = try f.run(&.{ "--take-kept", ".claude/none.md" });
+    try testing.expectEqual(@as(u8, 1), none.code);
+    try expectContains(none.err, "neither the copy nor the kept copy has a file there");
 }
 
 test "keep --take-local and --take-kept: settle a path whose local copy differs; a path not kept names keep" {

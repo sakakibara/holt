@@ -41,7 +41,12 @@ pub const Facts = struct {
     /// Whether a new local member's name is a valid kept path
     /// (`paths.check`).
     keepable: bool = true,
+    /// The side `holt keep --take-local|--take-kept` named this member to
+    /// win, whatever the base says.
+    take: ?Side = null,
 };
+
+pub const Side = enum { local, kept };
 
 pub const Action = enum {
     none,
@@ -99,6 +104,7 @@ fn same(x: Content, y: Content, f: Facts) bool {
 /// entry for it), and its local and kept sides.
 pub fn decide(b: ?Content, l: Seen, k: Seen, f: Facts) Decision {
     if (k == .online_only) return d(.none, .online_only, true);
+    if (f.take) |side| return taken(b, l, k, f, side);
     if (l == .not_regular) return d(.none, .copy_member_skipped, false);
     if (l == .unreadable or k == .unreadable or k == .not_regular) return conflict;
     if (l == .dir or k == .dir) return conflict;
@@ -144,6 +150,24 @@ pub fn decide(b: ?Content, l: Seen, k: Seen, f: Facts) Decision {
         },
         else => unreachable,
     }
+}
+
+/// A member a take names: the named side is written over the other, or,
+/// when it is missing, the other side's file is removed. Only regular files
+/// and absences are taken; while the kept directory is changing only a
+/// pull is.
+fn taken(b: ?Content, l: Seen, k: Seen, f: Facts, side: Side) Decision {
+    const from = if (side == .local) l else k;
+    const to = if (side == .local) k else l;
+    if (from != .file and from != .missing) return conflict;
+    if (to != .file and to != .missing) return conflict;
+    if (from == .file and to == .file and same(from.file, to.file, f)) return d(.record, .ok, false);
+    if (from == .missing and to == .missing) return if (b != null) d(.drop, .ok, false) else d(.none, .ok, false);
+    if (f.kept_changing and !(side == .kept and from == .file)) return changing;
+    return switch (side) {
+        .local => if (from == .file) d(.push, .copy_pushed, false) else d(.delete_kept, .copy_deleted_kept, false),
+        .kept => if (from == .file) d(.pull, .copy_pulled, false) else d(.delete_local, .copy_deleted_local, false),
+    };
 }
 
 fn c(ch: u8, exec: bool) Content {
@@ -299,4 +323,41 @@ test "copy.decide: no outcome but a closing-rule one moves a file unless one sid
             .delete_local => try testing.expect(mem and !changing_dir and !pushed and k == .missing and l == .file and same(l.file, b.?, f)),
         }
     };
+}
+
+test "copy.decide: a take writes the named side over the other whatever the base says, and removes the other side's file when the named side has none" {
+    var tl = member;
+    tl.take = .local;
+    var tk = member;
+    tk.take = .kept;
+    for ([_]?Content{ null, c('a', false), c('l', false), c('k', false) }) |b| {
+        try expect(d(.push, .copy_pushed, false), decide(b, file('l'), file('k'), tl));
+        try expect(d(.pull, .copy_pulled, false), decide(b, file('l'), file('k'), tk));
+        try expect(d(.push, .copy_pushed, false), decide(b, file('l'), .missing, tl));
+        try expect(d(.delete_local, .copy_deleted_local, false), decide(b, file('l'), .missing, tk));
+        try expect(d(.delete_kept, .copy_deleted_kept, false), decide(b, .missing, file('k'), tl));
+        try expect(d(.pull, .copy_pulled, false), decide(b, .missing, file('k'), tk));
+        try expect(d(.record, .ok, false), decide(b, file('s'), file('s'), tl));
+    }
+    try expect(d(.drop, .ok, false), decide(c('a', false), .missing, .missing, tl));
+    try expect(d(.none, .ok, false), decide(null, .missing, .missing, tk));
+}
+
+test "copy.decide: a take moves nothing for a directory, a link, or an unread side, and while the kept directory changes only pulls a kept file" {
+    var tl = member;
+    tl.take = .local;
+    var tk = member;
+    tk.take = .kept;
+    for ([_]Facts{ tl, tk }) |f| {
+        for ([_]Seen{ .dir, .not_regular, .unreadable, .online_only }) |odd| {
+            if (odd != .online_only) try expect(conflict, decide(null, odd, file('k'), f));
+            try expect(if (odd == .online_only) d(.none, .online_only, true) else conflict, decide(null, file('l'), odd, f));
+        }
+    }
+    tl.kept_changing = true;
+    tk.kept_changing = true;
+    try expect(changing, decide(null, file('l'), file('k'), tl));
+    try expect(changing, decide(null, .missing, file('k'), tl));
+    try expect(changing, decide(null, file('l'), .missing, tk));
+    try expect(d(.pull, .copy_pulled, false), decide(null, file('l'), file('k'), tk));
 }

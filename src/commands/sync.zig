@@ -1319,5 +1319,7 @@ test "run: a copied directory with a file changed on both sides names that file,
     try std.Io.Dir.cwd().writeFile(fsutil.io(), .{ .sub_path = kp, .data = "kept" });
     const got = try testutil.runCmd(arena, command.run, bed.ws, &.{});
     try testing.expectEqual(@as(u8, 1), got.code);
-    try testing.expect(hasText(got.out, try arena.print("not synced: {s}: copy_conflict - run: holt keep --take-local ", .{try bed.shown(local)})));
+    const shown = try bed.shown(local);
+    try testing.expect(hasText(got.out, try arena.print("not synced: {s}: copy_conflict - run: holt keep --take-local {s}", .{ shown, shown })));
+    try testing.expect(hasText(got.out, try arena.print("holt keep --take-kept {s}", .{shown})));
 }

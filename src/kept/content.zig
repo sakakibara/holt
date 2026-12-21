@@ -166,18 +166,42 @@ const FileId = struct {
     /// with a 64-bit volume serial and, on older filesystems, only a 64-bit
     /// index with a 32-bit one. Ids of different forms are not compared.
     form: enum { unix, wide, narrow, unknown } = .unix,
+    /// When the object was created, in nanoseconds, where the filesystem
+    /// records it: an inode number reused for a new object then still
+    /// reads as another identity.
+    birth: ?i128 = null,
+    /// A directory's inode generation on Linux, where the filesystem keeps
+    /// one: a new inode gets a new one, so a directory created again in
+    /// place within one tick of the kernel's coarse clock still differs.
+    generation: ?u32 = null,
 
     const unknown: FileId = .{ .dev = 0, .ino = 0, .form = .unknown };
 };
+
+fn linuxGeneration(z: [*:0]const u8) ?u32 {
+    const linux = std.os.linux;
+    const rc = linux.open(z, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    var gen: u32 = 0;
+    if (linux.errno(linux.ioctl(fd, linux.IOCTL.IOR('v', 1, c_long), @intFromPtr(&gen))) != .SUCCESS) return null;
+    return gen;
+}
 
 fn fileId(alloc: std.mem.Allocator, path: []const u8) !?FileId {
     if (builtin.os.tag == .linux) {
         const linux = std.os.linux;
         const z = try alloc.dupeSentinel(u8, path, 0);
         var sx: linux.Statx = undefined;
-        const rc = linux.statx(linux.AT.FDCWD, z, linux.AT.SYMLINK_NOFOLLOW, .{ .INO = true }, &sx);
+        const rc = linux.statx(linux.AT.FDCWD, z, linux.AT.SYMLINK_NOFOLLOW, .{ .INO = true, .BTIME = true }, &sx);
         return switch (linux.errno(rc)) {
-            .SUCCESS => .{ .dev = (@as(u64, sx.dev_major) << 32) | sx.dev_minor, .ino = sx.ino },
+            .SUCCESS => .{
+                .dev = (@as(u64, sx.dev_major) << 32) | sx.dev_minor,
+                .ino = sx.ino,
+                .birth = if (sx.mask.BTIME) @as(i128, sx.btime.sec) * std.time.ns_per_s + sx.btime.nsec else null,
+                .generation = if (linux.S.ISDIR(sx.mode)) linuxGeneration(z) else null,
+            },
             .NOENT, .NOTDIR => null,
             .ACCES, .PERM => error.AccessDenied,
             else => |e| std.posix.unexpectedErrno(e),
@@ -186,7 +210,9 @@ fn fileId(alloc: std.mem.Allocator, path: []const u8) !?FileId {
         const z = try alloc.dupeSentinel(u8, path, 0);
         var st: std.c.Stat = undefined;
         if (std.c.fstatat(std.c.AT.FDCWD, z, &st, std.c.AT.SYMLINK_NOFOLLOW) == 0) {
-            return .{ .dev = @as(u32, @bitCast(st.dev)), .ino = st.ino };
+            const b = st.birthtimespec;
+            const recorded = b.sec != 0 or b.nsec != 0;
+            return .{ .dev = @as(u32, @bitCast(st.dev)), .ino = st.ino, .birth = if (recorded) @as(i128, b.sec) * std.time.ns_per_s + b.nsec else null };
         }
         return switch (std.c.errno(-1)) {
             .NOENT, .NOTDIR => null,
@@ -203,13 +229,28 @@ fn fileId(alloc: std.mem.Allocator, path: []const u8) !?FileId {
     return .{ .dev = 0, .ino = @intCast(st.inode) };
 }
 
+/// Whether the identity of the directory at `path` tells it from one created
+/// again in its place at once: a Linux inode generation, or a Darwin
+/// creation time, whose inode numbers APFS never reuses.
+pub fn recreationVisible(alloc: std.mem.Allocator, path: []const u8) !bool {
+    const got = (try fileId(alloc, path)) orelse return false;
+    if (got.generation != null) return true;
+    return builtin.os.tag.isDarwin() and got.birth != null;
+}
+
 /// The identity of the object at `path`, not followed if it is a link, as
-/// text that compares equal only for the same object on the same device:
+/// text that compares equal only for the same object on the same device,
+/// its creation time and a directory's inode generation included where the
+/// filesystem keeps them:
 /// null when absent, `error.IdentityUnknown` when it cannot be identified.
 pub fn identity(alloc: std.mem.Allocator, path: []const u8) !?[]const u8 {
     const got = (try fileId(alloc, path)) orelse return null;
     if (got.form == .unknown) return error.IdentityUnknown;
-    return try alloc.print("{s}:{x}:{x}", .{ @tagName(got.form), got.dev, got.ino });
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    try out.writer.print("{s}:{x}:{x}", .{ @tagName(got.form), got.dev, got.ino });
+    if (got.birth) |b| try out.writer.print(":b{d}", .{b});
+    if (got.generation) |g| try out.writer.print(":g{x}", .{g});
+    return out.written();
 }
 
 /// The identity of the object at `path`, opened in the long-path form
@@ -1263,4 +1304,22 @@ test "handleIs: an open file matches its own path only, and a closed one matches
     try testing.expect(!try handleIs(a, file, try f.path("missing")));
     file.close(io());
     try testing.expect(!try handleIs(a, file, one));
+}
+
+test "identity: a directory deleted and created again at one path reads as another, where the filesystem tells them apart" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = try a.dupe(u8, buf[0..try tmp.dir.realPath(testing.io, &buf)]);
+    const d = try std.Io.Dir.path.join(a, &.{ root, "kept" });
+    try std.Io.Dir.cwd().createDirPath(io(), d);
+    if (!try recreationVisible(a, d)) return error.SkipZigTest;
+    const before = (try identity(a, d)).?;
+    try std.Io.Dir.cwd().deleteDir(io(), d);
+    try std.Io.Dir.cwd().createDirPath(io(), d);
+    try testing.expect(!std.mem.eql(u8, before, (try identity(a, d)).?));
+    try testing.expectEqualStrings((try identity(a, d)).?, (try identity(a, d)).?);
 }
