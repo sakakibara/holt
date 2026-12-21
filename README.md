@@ -817,7 +817,11 @@ user `PATH`. Pin a version or change the location by setting `$env:HOLT_VERSION`
 ## Compatibility
 
 - **Zig:** holt builds with Zig 0.17 (`minimum_zig_version = 0.17.0`), and
-  release binaries are built with Zig 0.17.0.
+  release binaries are built with Zig 0.17.1.
+- **0.11.x:** superseded by 0.12.0, which breaks on machines that cannot
+  create symlinks. It takes security and data-loss fixes through
+  2027-03-21, released as patches from a `v0.11.x` branch. That date moves
+  earlier only with 90 days' notice in this section.
 - **0.10.x:** the last series that builds with Zig 0.16, from v0.10.2. It
   takes security and data-loss fixes through 2027-02-16, released as
   patches from a `v0.10.x` branch. That date moves earlier only with 90
