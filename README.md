@@ -254,10 +254,12 @@ A copy differs from a link in three ways:
   side is not on the other.
 - A file changed on both sides since the last sync is a conflict. sync moves
   nothing and names the file, and `holt keep --take-local <path>` or `holt
-  keep --take-kept <path>` settles it. Whatever sync replaces or removes is
-  set aside first. When the kept copy changed after this working tree's own
-  last push, sync brings the change in and names the aside entry holding
-  what this copy held.
+  keep --take-kept <path>` settles it, where `<path>` is the kept path or one
+  file inside a copied directory. Taking a side where that file is missing
+  removes the file from the other side. Whatever sync or a take replaces or
+  removes is set aside first. When the kept copy changed after this working
+  tree's own last push, sync brings the change in and names the aside entry
+  holding what this copy held.
 - git can overwrite or remove a copy where it could not touch a link. A
   checkout that brings a tracked file to the copy's path overwrites it, and
   `git clean -X` removes it. Run `holt sync` before either, so the kept copy
@@ -982,7 +984,7 @@ list, or `holt <command> --help` for one command's usage.
 | `holt project remove <project> [--yes]` | Remove a project's content and hub (clones kept); type `org/name` to confirm unless `--yes` |
 | `holt keep <path>...` | Keep what does not sync: an entry directly at a hub root moves into the project's synced content, leaving a symlink; a file or directory inside a clone or linked worktree moves into `<synced_root>/kept/<host>/<owner>/<repo>/` and is linked from the clone on every machine (see [Kept files](#kept-files)) |
 | `holt keep --review [<path>] [--all]` | Ask about each file not kept in a clone, a hub root and its member clones, or with `--all` every clone and hub root |
-| `holt keep --take-local <path>` / `--take-kept <path>` | Settle a kept path whose local copy differs: make the local copy the kept copy, or set it aside and link the kept copy |
+| `holt keep --take-local <path>` / `--take-kept <path>` | Settle a kept path, or one file of a copied directory, whose local copy differs: make the local copy the kept copy, or set it aside and take the kept copy |
 | `holt keep --take-aside <entry>` | Make an aside entry the kept copy of its path |
 | `holt keep --prune-aside [--older-than <days>] [<entry>...] [--yes]` | Remove the aside entries older than 30 days nothing still needs, or the entries named; asks unless `--yes` |
 | `holt keep --from <old key> [<path>]` | Copy the kept files a renamed or transferred repo left under its old key into the clone's key |

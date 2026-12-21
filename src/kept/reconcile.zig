@@ -1587,7 +1587,7 @@ const Run = struct {
     }
 };
 
-fn copyOutcome(o: copy.Outcome) Outcome {
+pub fn copyOutcome(o: copy.Outcome) Outcome {
     return switch (o) {
         .ok => .ok,
         .online_only => .online_only,

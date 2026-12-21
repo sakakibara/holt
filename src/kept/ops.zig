@@ -25,6 +25,7 @@ const ctx_mod = @import("ctx.zig");
 const interrupt = @import("interrupt.zig");
 const forms = @import("forms.zig");
 const copied = @import("copied.zig");
+const copy = @import("copy.zig");
 const base_mod = @import("base.zig");
 const testing = std.testing;
 
@@ -105,16 +106,21 @@ pub const TakeOptions = struct {
 pub const TakeOutcome = struct {
     status: enum {
         /// The path is linked to its kept copy, or for a copy holds the
-        /// same files as it, which now holds what the command asked for.
+        /// same files as it, which now holds what the command asked for;
+        /// for a member, that one file is settled as the command asked.
         taken,
         /// A healthy link to the kept copy was already there: there was no
         /// local content to take or replace.
         already_linked,
+        /// The member's two sides already held the same file.
+        already_same,
     },
-    /// The aside entry holding the local content replaced by the link.
+    /// The aside entry holding the local content the take replaced or
+    /// removed.
     local_entry: ?[]const u8 = null,
-    /// The aside entry holding the kept copy `--take-local` replaced; null
-    /// when the kept copy already held the result or was absent.
+    /// The aside entry holding the kept content `--take-local` replaced or
+    /// removed; null when the kept copy already held the result or was
+    /// absent.
     kept_entry: ?[]const u8 = null,
     /// As `place.KeepOutcome.temp_entry`.
     temp_entry: ?[]const u8 = null,
@@ -128,6 +134,12 @@ pub const TakeOutcome = struct {
     staging_left: []const place.Left = &.{},
     /// As `place.KeepOutcome.hidden`.
     hidden: []const place.Hidden = &.{},
+    /// The member of a copied kept directory the take named, `/`-joined
+    /// under that directory; null for a take of a kept path.
+    member: ?[]const u8 = null,
+    /// The take of a member removed the other side's file, the named side
+    /// having none.
+    removed: bool = false,
 };
 
 /// `holt keep --take-local`: makes the local content at `rel` of the
@@ -142,7 +154,8 @@ pub const TakeOutcome = struct {
 /// not have arrived: the kept copy is absent while another machine's fact
 /// names the path, or holds other content than such a fact records and no
 /// aside entry here holds that content. Nothing overrides it; once the
-/// backend delivers, the take goes ahead.
+/// backend delivers, the take goes ahead. A file inside a kept directory
+/// this working tree holds as a copy is taken alone (`takeMember`).
 pub fn takeLocal(ctx: Ctx, index: *const store.KeyIndex, path: []const u8, rel: []const u8, opts: TakeOptions) !TakeOutcome {
     return takeHere(ctx, index, path, rel, .take_local, opts);
 }
@@ -164,7 +177,9 @@ pub fn takeLocal(ctx: Ctx, index: *const store.KeyIndex, path: []const u8, rel: 
 /// interrupted write of the path is recorded, and the refusals of
 /// `openClone`. A refusal that gives the path up (`gaveUp`) clears an
 /// interrupted take's `pending` record, so it is never reported forever.
-/// Once linked it fails only as `place.keepPath` does.
+/// Once linked it fails only as `place.keepPath` does. A file inside a kept
+/// directory this working tree holds as a copy is taken alone
+/// (`takeMember`), with that function's refusals.
 pub fn takeKept(ctx: Ctx, index: *const store.KeyIndex, path: []const u8, rel: []const u8, opts: TakeOptions) !TakeOutcome {
     return takeHere(ctx, index, path, rel, .take_kept, opts);
 }
@@ -184,7 +199,7 @@ fn formIn(ctx: Ctx, c: clone.Clone, rel: []const u8, kind: content.Kind) !forms.
 
 fn takeHere(ctx: Ctx, index: *const store.KeyIndex, path: []const u8, rel: []const u8, op: clone.Op, opts: TakeOptions) !TakeOutcome {
     const a = ctx.alloc;
-    if (paths.keepable(rel)) |inv| return if (inv == .git_reads_unlinked) error.GitReadsUnlinked else error.InvalidPath;
+    if (paths.check(rel) != null) return error.InvalidPath;
     const o = try openClone(ctx, index, path, false);
     const c = o.c;
     const key = o.key;
@@ -199,6 +214,12 @@ fn takeHere(ctx: Ctx, index: *const store.KeyIndex, path: []const u8, rel: []con
     _ = try usableRecord(a, ctx.layout, key, o.roots);
     const ks = try store.loadKeyState(a, ctx.layout, key);
     const t: place.Tree = .{ .ctx = ctx, .c = c, .key = key, .chain = &.{key}, .roots = try store.syncedRoots(a, ctx.layout) };
+    if (ks.factsFor(rel).len == 0) if (keptDirAbove(ks, rel)) |top| {
+        if (try formIn(ctx, c, top, .dir) == .copy) {
+            return takeMember(t, index, ks, top, rel[top.len + 1 ..], if (op == .take_local) .local else .kept);
+        }
+    };
+    if (paths.keepable(rel)) |inv| return if (inv == .git_reads_unlinked) error.GitReadsUnlinked else error.InvalidPath;
     const src = try fsutil.joinSlashy(a, c.worktree, rel);
     const target = try ctx.layout.copyPath(a, key, rel);
 
@@ -271,6 +292,101 @@ fn takeHere(ctx: Ctx, index: *const store.KeyIndex, path: []const u8, rel: []con
         else => try std.mem.concat(a, place.Hidden, &.{ guarded, &.{.{ .found = .{ .worktree = c.worktree, .rel = ".", .entry = .other, .why = .failed, .detail = @errorName(err) } }} }),
     };
     return .{ .status = .taken, .local_entry = local.stamp, .kept_entry = kept_entry, .temp_entry = settled.entry, .exec_not_kept = !exec_kept, .form = form, .unsettled = unsettled, .staging_left = left, .hidden = hidden };
+}
+
+/// A take of `member`, a file under the kept directory `top` that this
+/// working tree holds as a copy: the exchange of `top` writes the `side`
+/// named over the other side's file, or removes the other side's file when
+/// the named side has none, setting what it replaces aside first; no other
+/// file moves. It goes ahead only where a sync would exchange `top`
+/// (`reconcile` at `plan`), refusing with `Tracked`, or `CopyNotExchanged`
+/// for any other reason sync reports. Refuses with `FileNotFound`
+/// when neither side has the member, `NotExchanged` for one the exchange
+/// leaves out (a directory on both sides, a reserved or skipped name),
+/// `KeptChanging` while the kept directory may be being replaced,
+/// `KeptOnlineOnly`, `NotRegular` for a directory, link or unreadable
+/// entry on one side against a file on the other, `Collision` for two
+/// names that fold to one, `NotCopied` while `top` is not yet a copy here
+/// (`holt sync` makes it), `CopyNotExchanged` when the directory as a
+/// whole cannot be exchanged now (`holt sync` says why), and for a write
+/// that failed `LocalChanged`, `KeptChanged`, `ParentNotDir`,
+/// `CopyVerifyFailed`, `AccessDenied`, `NoSpaceLeft`, `ReadOnlyFileSystem`,
+/// or `CopyWriteFailed` for any other cause.
+fn takeMember(t: place.Tree, index: *const store.KeyIndex, ks: store.KeyState, top: []const u8, member: []const u8, side: copy.Side) !TakeOutcome {
+    const ctx = t.ctx;
+    const a = ctx.alloc;
+    const c = t.c;
+    const plan = try reconcile_mod.reconcileHeld(ctx, index, c.worktree, .plan, null);
+    const found = for (plan.items) |i| {
+        if (i.worktree == null and i.copy and std.mem.eql(u8, i.rel, top)) break i;
+    } else {
+        for (plan.items) |i| if (i.worktree == null and i.outcome == .tracked and std.mem.eql(u8, i.rel, top)) return error.Tracked;
+        return error.CopyNotExchanged;
+    };
+    switch (found.outcome) {
+        .copy_made, .copy_restored => return error.NotCopied,
+        .online_only => return error.KeptOnlineOnly,
+        .ok, .copy_pulled, .copy_push_replaced, .copy_pushed, .copy_deleted_kept, .copy_deleted_local, .copy_conflict, .copy_kept_changing, .copy_member_refused, .copy_member_skipped => {},
+        else => return error.CopyNotExchanged,
+    }
+    var live: std.ArrayList(store.Fact) = .empty;
+    for (ks.factsFor(top)) |f| {
+        if (!try store.factRetired(a, ctx.layout, t.key, f)) try live.append(a, f);
+    }
+    const fold = (try clone.folding(a, c, true)).fold;
+    const r = try copied.exchange(.{
+        .ctx = ctx,
+        .tree = t,
+        .rel = top,
+        .kind = .dir,
+        .local = .{ .content = .dir },
+        .level = .apply,
+        .nonce = try base_mod.treeId(a, c.git_dir, true),
+        .fold = fold,
+        .ignore_case = try clone.ignoresCase(a, c.worktree),
+        .facts = live.items,
+        .take = .{ .member = member, .side = side },
+    });
+    const m = r.taken orelse {
+        if (r.detail != null) return error.CopyNotExchanged;
+        for ([_][]const u8{ try fsutil.joinSlashy(a, c.worktree, top), try ctx.layout.copyPath(a, t.key, top) }) |root| {
+            if (try content.entryAt(try fsutil.joinSlashy(a, root, member)) != .absent) return error.NotExchanged;
+        }
+        return error.FileNotFound;
+    };
+    if (m.unsettled) {
+        if (m.detail) |dt| {
+            if (std.mem.eql(u8, dt, copied.fold_detail)) return error.Collision;
+            if (std.mem.eql(u8, dt, copied.unlike_detail)) return error.NotRegular;
+        }
+        return switch (m.outcome) {
+            .copy_kept_changing => error.KeptChanging,
+            .online_only => error.KeptOnlineOnly,
+            else => if (m.detail) |dt| errorNamed(dt) else error.NotRegular,
+        };
+    }
+    var rest = r;
+    rest.unsettled = false;
+    for (r.members) |x| if (x.unsettled) {
+        rest.unsettled = true;
+    };
+    return .{
+        .status = if (m.outcome == .ok) .already_same else .taken,
+        .local_entry = if (side == .kept) m.entry else null,
+        .kept_entry = if (side == .local) m.entry else null,
+        .form = .copy,
+        .unsettled = if (rest.unsettled) rest else null,
+        .member = member,
+        .removed = m.outcome == .copy_deleted_kept or m.outcome == .copy_deleted_local,
+    };
+}
+
+/// The error a failed write of a copy's member named.
+fn errorNamed(name: []const u8) error{ LocalChanged, KeptChanged, ParentNotDir, CopyVerifyFailed, AccessDenied, NoSpaceLeft, ReadOnlyFileSystem, CopyWriteFailed } {
+    inline for (.{ error.LocalChanged, error.KeptChanged, error.ParentNotDir, error.CopyVerifyFailed, error.AccessDenied, error.NoSpaceLeft, error.ReadOnlyFileSystem }) |e| {
+        if (std.mem.eql(u8, name, @errorName(e))) return e;
+    }
+    return error.CopyWriteFailed;
 }
 
 const Pre = struct {

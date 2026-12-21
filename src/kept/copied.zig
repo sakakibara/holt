@@ -56,7 +56,13 @@ pub const Job = struct {
     /// The live facts of the path, whose content a kept directory that
     /// changed identity must equal before anything is deleted or pushed.
     facts: []const store.Fact = &.{},
+    /// A member of a kept directory whose `side` wins, as a take names it;
+    /// every other member is then only decided, as at `plan`, and a take
+    /// that does not settle its member writes no base.
+    take: ?Take = null,
 };
+
+pub const Take = struct { member: []const u8, side: copy.Side };
 
 pub const Member = struct {
     /// `/`-joined under the kept path; "" for the kept file itself.
@@ -74,6 +80,9 @@ pub const Result = struct {
     done: bool,
     detail: ?[]const u8 = null,
     members: []const Member = &.{},
+    /// The member `Job.take` named, as it was decided and done; null when
+    /// the exchange decided no such member.
+    taken: ?Member = null,
 };
 
 fn whole(outcome: copy.Outcome, unsettled: bool, done: bool, detail: ?[]const u8) Result {
@@ -114,6 +123,7 @@ fn see(alloc: std.mem.Allocator, path: []const u8, found: Found, recorded: ?base
             const before = (base_mod.statOf(path) catch return .unreadable) orelse return .missing;
             const exec = if (exec_bits) isExec(path) else exec_fallback;
             if (b) |bf| if (base_mod.fresh(before, recorded, recorded_ns)) return .{ .file = .{ .sha256 = bf.sha256, .exec = exec } };
+            if (builtin.is_test) hashed_for_test += 1;
             const hex = content.hashFile(alloc, path) catch |err| switch (err) {
                 error.OnlineOnly => return .online_only,
                 else => return .unreadable,
@@ -205,11 +215,22 @@ const Pair = struct {
     ambiguous: bool = false,
 };
 
-fn pairOf(alloc: std.mem.Allocator, list: *std.ArrayList(Pair), fold: paths.Folding, path: []const u8) !*Pair {
+const PairIndex = std.StringHashMapUnmanaged(usize);
+
+fn pairOf(alloc: std.mem.Allocator, list: *std.ArrayList(Pair), at: *PairIndex, fold: paths.Folding, path: []const u8) !*Pair {
     const k = try fold.key(alloc, path);
-    for (list.items) |*p| if (std.mem.eql(u8, p.key, k)) return p;
-    try list.append(alloc, .{ .key = k });
-    return &list.items[list.items.len - 1];
+    const got = try at.getOrPut(alloc, k);
+    if (!got.found_existing) {
+        got.value_ptr.* = list.items.len;
+        try list.append(alloc, .{ .key = k });
+    }
+    return &list.items[got.value_ptr.*];
+}
+
+fn foldedSet(alloc: std.mem.Allocator, fold: paths.Folding, names: []const []const u8) !std.StringHashMapUnmanaged(void) {
+    var set: std.StringHashMapUnmanaged(void) = .empty;
+    for (names) |n| try set.put(alloc, try fold.key(alloc, n), {});
+    return set;
 }
 
 /// Whether the folded path `key` is one of `blocked`, or lies below one.
@@ -224,29 +245,28 @@ fn under(alloc: std.mem.Allocator, fold: paths.Folding, blocked: []const []const
 
 fn pairs(alloc: std.mem.Allocator, fold: paths.Folding, local: Walk, kept: Walk) ![]Pair {
     var list: std.ArrayList(Pair) = .empty;
+    var at: PairIndex = .empty;
     for (local.entries) |e| {
-        const p = try pairOf(alloc, &list, fold, e.path);
+        const p = try pairOf(alloc, &list, &at, fold, e.path);
         if (p.local != null) p.ambiguous = true;
         p.local = e.path;
         p.local_found = e.found;
     }
     for (kept.entries) |e| {
-        const p = try pairOf(alloc, &list, fold, e.path);
+        const p = try pairOf(alloc, &list, &at, fold, e.path);
         if (p.kept != null) p.ambiguous = true;
         p.kept = e.path;
         p.kept_found = e.found;
     }
+    const local_dirs = try foldedSet(alloc, fold, local.dirs);
+    const kept_dirs = try foldedSet(alloc, fold, kept.dirs);
     for (list.items) |*p| {
         if (p.local == null) {
-            for (local.dirs) |d| if (std.mem.eql(u8, try fold.key(alloc, d), p.key)) {
-                p.local_found = .dir;
-            };
+            if (local_dirs.contains(p.key)) p.local_found = .dir;
             if (try under(alloc, fold, local.blocked, p.key)) p.local_found = .unreadable;
         }
         if (p.kept == null) {
-            for (kept.dirs) |d| if (std.mem.eql(u8, try fold.key(alloc, d), p.key)) {
-                p.kept_found = .dir;
-            };
+            if (kept_dirs.contains(p.key)) p.kept_found = .dir;
             if (try under(alloc, fold, kept.blocked, p.key)) p.kept_found = .unreadable;
         }
     }
@@ -258,8 +278,29 @@ fn pairs(alloc: std.mem.Allocator, fold: paths.Folding, local: Walk, kept: Walk)
     return list.items;
 }
 
+fn identityOrNull(a: std.mem.Allocator, path: []const u8) !?[]const u8 {
+    return content.identity(a, path) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => null,
+    };
+}
+
+/// Whether the recorded stat `s` is old enough at `recorded_ns` that a file
+/// still showing it holds what was read then.
+fn settledBy(s: ?base_mod.Stat, recorded_ns: i96) bool {
+    const st = s orelse return false;
+    return st.ctime_ns != 0 and st.mtime_ns + base_mod.granularity_ns < recorded_ns and st.ctime_ns + base_mod.granularity_ns < recorded_ns;
+}
+
+/// Under test: how far ahead of the real clock an exchange records its
+/// time, so files written just before read as settled, and how many files
+/// exchanges have hashed.
+pub var clock_ahead_for_test: i96 = 0;
+pub var hashed_for_test: usize = 0;
+
 fn now() i96 {
-    return std.Io.Clock.real.now(io()).nanoseconds;
+    const real = std.Io.Clock.real.now(io()).nanoseconds;
+    return if (builtin.is_test) real + clock_ahead_for_test else real;
 }
 
 /// Whether another machine's staging area holds a write to the key: that
@@ -295,6 +336,16 @@ const Ex = struct {
     recorded_ns: i96,
     /// What `keptChanging` found of the kept directory at the start.
     dir: DirState = .{},
+    taken: ?Member = null,
+    /// The kept directory's identity read before a conversion or restore
+    /// copied it.
+    copied_id: ?[]const u8 = null,
+    /// The base's entries by path.
+    old_files: std.StringHashMapUnmanaged(base_mod.File) = .empty,
+
+    fn oldFile(x: *const Ex, member: []const u8) ?base_mod.File {
+        return x.old_files.get(member);
+    }
 
     fn full(x: *const Ex, member: []const u8) ![]const u8 {
         return if (member.len == 0) x.job.rel else x.a.print("{s}/{s}", .{ x.job.rel, member });
@@ -321,15 +372,15 @@ const Ex = struct {
         try x.files.append(x.a, .{ .path = member, .sha256 = c.sha256, .exec = c.exec, .local = local, .kept = kept, .pushed = pushed });
     }
 
-    /// Carries the base's entry for `member` over unchanged, but for its
-    /// stats: they were taken against an older record time, so the next
-    /// exchange reads both sides.
+    /// Carries the base's entry for `member` over unchanged, but for a
+    /// stat too recent for the base's record time to vouch for (git's racy
+    /// rule): it is dropped, so the next exchange reads that side.
     fn keepOld(x: *Ex, member: []const u8) !void {
         const o = x.old orelse return;
-        if (o.file(member)) |f| {
+        if (x.oldFile(member)) |f| {
             var kept_entry = f;
-            kept_entry.local = null;
-            kept_entry.kept = null;
+            if (!settledBy(f.local, o.recorded_ns)) kept_entry.local = null;
+            if (!settledBy(f.kept, o.recorded_ns)) kept_entry.kept = null;
             try x.files.append(x.a, kept_entry);
         }
     }
@@ -381,13 +432,16 @@ const Ex = struct {
     }
 
     fn add(x: *Ex, m: Member) !void {
+        if (x.job.take) |tk| if (std.mem.eql(u8, try x.job.fold.key(x.a, m.path), try x.job.fold.key(x.a, tk.member))) {
+            x.taken = m;
+        };
         try x.members.append(x.a, m);
     }
 
     /// Decides and carries out one file.
     fn one(x: *Ex, member: []const u8, lf: Found, kf: Found, facts: copy.Facts, ambiguous: bool) !void {
         const a = x.a;
-        const bf: ?base_mod.File = if (x.old) |o| o.file(member) else null;
+        const bf: ?base_mod.File = x.oldFile(member);
         const ns: i96 = if (x.old) |o| o.recorded_ns else 0;
         const lpath = try x.localPath(member);
         const kpath = try x.keptPath(member);
@@ -402,9 +456,12 @@ const Ex = struct {
         var dec = copy.decide(b, l, k, per);
         if (ambiguous) dec = .{ .action = .none, .outcome = .copy_conflict, .unsettled = true };
         var m: Member = .{ .path = member, .outcome = dec.outcome, .unsettled = dec.unsettled };
-        if (ambiguous) m.detail = "two names on one side fold to one";
+        if (ambiguous) {
+            m.detail = fold_detail;
+        } else if (dec.outcome == .copy_conflict and (unlike(l) or unlike(k))) m.detail = unlike_detail;
 
-        const allowed = switch (x.job.level) {
+        const others_plan = x.job.take != null and facts.take == null;
+        const allowed = if (others_plan) false else switch (x.job.level) {
             .plan => false,
             .fix => switch (dec.action) {
                 .none, .record, .drop => true,
@@ -458,6 +515,16 @@ const Ex = struct {
         try x.add(f);
     }
 };
+
+pub const fold_detail = "two names on one side fold to one";
+pub const unlike_detail = "a directory, link or unreadable entry on one side";
+
+fn unlike(s: copy.Seen) bool {
+    return switch (s) {
+        .dir, .not_regular, .unreadable, .online_only => true,
+        .missing, .file => false,
+    };
+}
 
 /// The most telling outcome of `members` for the path as a whole: the
 /// first unsettled one by severity, else the first action by weight, else
@@ -514,8 +581,10 @@ pub fn exchange(job: Job) !Result {
         .absent => null,
         .base => |b| b,
         .newer => return whole(.copy_conflict, true, false, "base written by a newer holt"),
+        .unreadable => return whole(.copy_conflict, true, false, "base cannot be read"),
     };
     var x: Ex = .{ .job = job, .a = a, .lp = lp, .kp = kp, .old = old, .exec_ignored = if (old) |o| o.exec_ignored else false, .recorded_ns = now() };
+    if (old) |o| for (o.files) |f| try x.old_files.put(a, f.path, f);
 
     if (job.level != .plan and job.kind == .dir and !try settleMembers(job)) {
         return whole(.copy_conflict, true, false, "an interrupted write into the copy cannot be settled");
@@ -524,6 +593,7 @@ pub fn exchange(job: Job) !Result {
     switch (job.local) {
         .link => |raw| {
             if (job.level == .plan) return whole(.copy_made, false, false, null);
+            if (job.kind == .dir) x.copied_id = try identityOrNull(a, kp);
             const h = content.hashPath(a, kp) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 error.OnlineOnly => return whole(.online_only, true, false, null),
@@ -538,6 +608,7 @@ pub fn exchange(job: Job) !Result {
         },
         .absent => {
             if (job.level == .plan) return whole(.copy_restored, false, false, null);
+            if (job.kind == .dir) x.copied_id = try identityOrNull(a, kp);
             const h = content.hashPath(a, kp) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 error.OnlineOnly => return whole(.online_only, true, false, null),
@@ -566,6 +637,7 @@ pub fn exchange(job: Job) !Result {
         };
         x.dir = try keptChanging(job, kp, old);
         const changing = x.dir.changing;
+        const take_key: ?[]const u8 = if (job.take) |tk| try job.fold.key(a, tk.member) else null;
         for (try pairs(a, job.fold, lw, kw)) |p| {
             const member = p.local orelse p.kept.?;
             const keepable = paths.check(try x.full(member)) == null;
@@ -574,13 +646,15 @@ pub fn exchange(job: Job) !Result {
                 .kept_changing = changing,
                 .exec_compared = !x.exec_ignored,
                 .keepable = keepable,
+                .take = if (take_key != null and std.mem.eql(u8, p.key, take_key.?)) job.take.?.side else null,
             }, p.ambiguous);
         }
     }
 
-    if (job.level != .plan) try writeBase(&x);
+    const refused_take = job.take != null and (x.taken == null or x.taken.?.unsettled);
+    if (job.level != .plan and !refused_take) try writeBase(&x);
     const s = summary(x.members.items);
-    return .{ .outcome = s.outcome, .unsettled = s.unsettled, .done = s.done, .members = x.members.items };
+    return .{ .outcome = s.outcome, .unsettled = s.unsettled, .done = s.done, .members = x.members.items, .taken = x.taken };
 }
 
 /// What an exchange found of the kept directory at its start.
@@ -658,9 +732,16 @@ pub fn restore(t: place.Tree, rel: []const u8, kp: []const u8, want: content.Has
 /// Records every file of the path as the copy just made or restored holds
 /// it, which is what the kept copy held when it was copied. No kept stat
 /// is recorded, so the next exchange reads the kept side, and a change
-/// that reached it meanwhile is pulled, never pushed over.
+/// that reached it meanwhile is pulled, never pushed over. A kept
+/// directory's identity is recorded only when it was the same before and
+/// after the copy and no other machine's write to it is visible.
 fn recordAll(x: *Ex) !void {
     const a = x.a;
+    if (x.job.kind == .dir) if (x.copied_id) |before| {
+        const after = try identityOrNull(a, x.kp);
+        const still = after != null and std.mem.eql(u8, before, after.?);
+        if (still and !try stagingVisible(a, x.job.ctx.layout, x.job.ctx.machine_id, x.job.tree.key)) x.dir.id = after;
+    };
     if (x.job.kind == .file) {
         try recordLocal(x, "");
     } else {
@@ -918,6 +999,26 @@ test "copied: a member this tree pushed last that goes missing from the kept cop
     try testing.expectEqual(content.Entry.absent, try content.entryAt(try b.local("b")));
 }
 
+test "copied: a kept directory deleted and created again in place pushes and deletes nothing while it fills, where the filesystem tells the two apart" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const a = f.alloc();
+    const b = try Bed.init(&f, ".claude", .dir);
+    try b.writeLocal("a", "a");
+    try b.writeKept("a", "a");
+    try b.writeLocal("b", "b");
+    try b.writeKept("b", "b");
+    try expectOutcome(try b.run(.apply), .ok, false);
+    if (!try content.recreationVisible(a, try b.kept(""))) return error.SkipZigTest;
+
+    try std.Io.Dir.cwd().deleteTree(io(), try b.kept(""));
+    try b.writeKept("a", "a");
+    try b.writeLocal("c", "local-new");
+    try expectOutcome(try b.run(.apply), .copy_kept_changing, true);
+    try testing.expectEqualStrings("b", try b.readLocal("b"));
+    try testing.expectEqual(content.Entry.absent, try content.entryAt(try b.kept("c")));
+}
+
 /// Replaces the kept directory of `b` as a swap does: the new one is built
 /// beside it and renamed into place while the old one still exists, so the
 /// two are different directories.
@@ -1148,4 +1249,134 @@ test "copied: a cut-short temporary of an interrupted member pull is set aside, 
     try testing.expectEqual(content.Entry.absent, try content.entryAt(try b.kept("gone")));
     try testing.expectEqual(content.Entry.absent, try content.entryAt(tmp));
     try testing.expectEqual(@as(usize, 0), (try clone.readPending(a, b.t.c.common_dir)).len);
+}
+
+fn boundedRun(n: usize) !void {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const a = f.alloc();
+    const b = try Bed.init(&f, ".claude", .dir);
+    for (0..n) |i| {
+        const name = try a.print("d{d}/f{d}.md", .{ i % 100, i });
+        try b.writeLocal(name, name);
+        try b.writeKept(name, name);
+    }
+    clock_ahead_for_test = 10 * std.time.ns_per_s;
+    defer clock_ahead_for_test = 0;
+
+    hashed_for_test = 0;
+    try expectOutcome(try b.run(.apply), .ok, false);
+    try testing.expect(hashed_for_test <= 2 * n);
+
+    hashed_for_test = 0;
+    try expectOutcome(try b.run(.apply), .ok, false);
+    try testing.expectEqual(@as(usize, 0), hashed_for_test);
+
+    try b.writeLocal("d7/f7.md", "edited");
+    hashed_for_test = 0;
+    const edited = try b.run(.apply);
+    try testing.expectEqual(copy.Outcome.copy_pushed, Bed.member(edited, "d7/f7.md").?.outcome);
+    try testing.expect(hashed_for_test <= 2);
+}
+
+test "copied: a copy of 1,000 unchanged files hashes each side at most once, and once recorded reads none until one changes" {
+    try boundedRun(1000);
+}
+
+test "copied: a 10,000-file copy is exchanged in a bounded number of reads" {
+    try boundedRun(10_000);
+}
+
+test "copied: a base that cannot be read moves nothing and says so" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const b = try Bed.init(&f, ".claude", .dir);
+    try b.writeLocal("a", "a");
+    try b.writeKept("a", "a");
+    try expectOutcome(try b.run(.apply), .ok, false);
+    try b.writeLocal("a", "edited");
+    content.large_read_max_for_test = 8;
+    defer content.large_read_max_for_test = null;
+    const r = try b.run(.apply);
+    try expectOutcome(r, .copy_conflict, true);
+    try testing.expectEqualStrings("base cannot be read", r.detail.?);
+    try testing.expectEqualStrings("a", try content.readSmall(f.alloc(), try b.kept("a")));
+}
+
+fn takeRun(b: Bed, member: []const u8, side: copy.Side) !Result {
+    const a = b.f.alloc();
+    return exchange(.{
+        .ctx = b.t.ctx,
+        .tree = b.t,
+        .rel = b.rel,
+        .kind = .dir,
+        .local = .{ .content = .dir },
+        .level = .apply,
+        .nonce = try base_mod.treeId(a, b.t.c.git_dir, true),
+        .fold = .{ .case = false, .norm = false },
+        .ignore_case = false,
+        .take = .{ .member = member, .side = side },
+    });
+}
+
+test "copied: a take leaves the other files' records standing, so the next exchange reads only what the take wrote; a refused take writes no base" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const b = try Bed.init(&f, ".claude", .dir);
+    for ([_][]const u8{ "a", "b", "c" }) |n| {
+        try b.writeLocal(n, n);
+        try b.writeKept(n, n);
+    }
+    clock_ahead_for_test = 10 * std.time.ns_per_s;
+    defer clock_ahead_for_test = 0;
+    try expectOutcome(try b.run(.apply), .ok, false);
+
+    const refused = try takeRun(b, "typo", .local);
+    try testing.expect(refused.taken == null);
+    hashed_for_test = 0;
+    try expectOutcome(try b.run(.apply), .ok, false);
+    try testing.expectEqual(@as(usize, 0), hashed_for_test);
+
+    try b.writeLocal("a", "a local");
+    try b.writeKept("a", "a kept");
+    try b.writeLocal("b", "b local");
+    const taken = try takeRun(b, "a", .local);
+    try testing.expectEqual(copy.Outcome.copy_pushed, taken.taken.?.outcome);
+    try testing.expectEqualStrings("b", try content.readSmall(f.alloc(), try b.kept("b")));
+    hashed_for_test = 0;
+    const next = try b.run(.apply);
+    try testing.expectEqual(copy.Outcome.copy_pushed, Bed.member(next, "b").?.outcome);
+    try testing.expect(hashed_for_test <= 3);
+}
+
+var swap_dir: []const u8 = "";
+
+fn swapDuringCopy(p: interrupt.Point) void {
+    if (p != .copy_pull_temp) return;
+    const a = std.heap.page_allocator;
+    const next = std.mem.concat(a, u8, &.{ swap_dir, ".next" }) catch return;
+    const old = std.mem.concat(a, u8, &.{ swap_dir, ".old" }) catch return;
+    fsutil.ensureDir(next) catch return;
+    std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = std.Io.Dir.path.join(a, &.{ next, "a" }) catch return, .data = "a" }) catch return;
+    std.Io.Dir.cwd().rename(swap_dir, std.Io.Dir.cwd(), old, io()) catch return;
+    std.Io.Dir.cwd().rename(next, std.Io.Dir.cwd(), swap_dir, io()) catch return;
+    std.Io.Dir.cwd().deleteTree(io(), old) catch {};
+}
+
+test "copied: a kept directory replaced while it is restored is not taken as settled, so a file not yet arrived is not deleted" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const b = try Bed.init(&f, ".claude", .dir);
+    try b.writeKept("a", "a");
+    try b.writeKept("b", "b");
+    swap_dir = try b.kept("");
+    interrupt.hook = swapDuringCopy;
+    defer interrupt.hook = null;
+    try expectOutcome(try b.run(.apply), .copy_restored, false);
+    interrupt.hook = null;
+    try testing.expectEqualStrings("b", try b.readLocal("b"));
+    try testing.expectEqual(content.Entry.absent, try content.entryAt(try b.kept("b")));
+
+    try expectOutcome(try b.run(.apply), .copy_kept_changing, true);
+    try testing.expectEqualStrings("b", try b.readLocal("b"));
 }

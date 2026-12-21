@@ -71,11 +71,13 @@ pub const Base = struct {
 
 pub const Read = union(enum) {
     /// No base, or one this working tree did not write: missing,
-    /// unreadable, or for another working tree or nonce.
+    /// malformed, or for another working tree or nonce.
     absent,
     base: Base,
     /// A base of a version this holt does not know.
     newer,
+    /// A base file is there but cannot be read.
+    unreadable,
 };
 
 /// The stat of the file at `path`, not followed if it is a link; null when
@@ -215,9 +217,10 @@ pub fn write(alloc: std.mem.Allocator, common_dir: []const u8, b: Base) !void {
 
 /// The base of `rel` in the working tree at `tree` whose id is `nonce`.
 pub fn read(alloc: std.mem.Allocator, common_dir: []const u8, tree: []const u8, rel: []const u8, nonce: ?[]const u8) !Read {
-    const bytes = content.readSmall(alloc, try basePath(alloc, common_dir, tree, rel)) catch |err| switch (err) {
+    const bytes = content.readLarge(alloc, try basePath(alloc, common_dir, tree, rel)) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        else => return .absent,
+        error.FileNotFound => return .absent,
+        else => return .unreadable,
     };
     return parse(alloc, bytes, tree, rel, nonce) catch |err| switch (err) {
         error.OutOfMemory => return err,
@@ -323,8 +326,10 @@ pub fn holds(alloc: std.mem.Allocator, common_dir: []const u8, tree: []const u8,
             };
             for (part.skipped) |sk| if (sk.why != .symlink) return false;
             if (part.files.len != b.files.len) return false;
+            var by_path: std.StringHashMapUnmanaged(File) = .empty;
+            for (b.files) |f| try by_path.put(alloc, f.path, f);
             for (part.files) |f| {
-                const want = b.file(f.path) orelse return false;
+                const want = by_path.get(f.path) orelse return false;
                 if (!std.mem.eql(u8, &want.sha256, &f.hex)) return false;
             }
             return true;
@@ -379,7 +384,7 @@ fn ownedBy(alloc: std.mem.Allocator, dir: []const u8, tree: []const u8) !bool {
     var it = d.iterate();
     while (try it.next(io())) |e| {
         if (e.kind != .file) continue;
-        const bytes = content.readSmall(alloc, try std.Io.Dir.path.join(alloc, &.{ dir, e.name })) catch continue;
+        const bytes = content.readLarge(alloc, try std.Io.Dir.path.join(alloc, &.{ dir, e.name })) catch continue;
         const v = json.parse(alloc, bytes, .{}) catch continue;
         if (v != .object) continue;
         const n = v.object.get("nonce") orelse continue;
@@ -399,7 +404,7 @@ fn pruneRels(alloc: std.mem.Allocator, dir: []const u8, kept: []const []const u8
     while (try it.next(io())) |e| {
         if (e.kind != .file) continue;
         const p = try std.Io.Dir.path.join(alloc, &.{ dir, e.name });
-        const bytes = content.readSmall(alloc, p) catch |err| switch (err) {
+        const bytes = content.readLarge(alloc, p) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => continue,
         };
@@ -421,7 +426,7 @@ fn treeNamed(alloc: std.mem.Allocator, root: []const u8, id: []const u8) !?[]con
     var it = d.iterate();
     while (try it.next(io())) |e| {
         if (e.kind != .file) continue;
-        const bytes = content.readSmall(alloc, try std.Io.Dir.path.join(alloc, &.{ dir, e.name })) catch continue;
+        const bytes = content.readLarge(alloc, try std.Io.Dir.path.join(alloc, &.{ dir, e.name })) catch continue;
         const v = json.parse(alloc, bytes, .{}) catch continue;
         if (v != .object) continue;
         const t = v.object.get("tree") orelse continue;

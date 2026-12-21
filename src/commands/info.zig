@@ -377,6 +377,38 @@ test "run: each member repo lists its kept paths with their state, and --json ad
     }
 }
 
+test "run: a kept path held as a copy is copy once synced, and copy not synced while its copy differs" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sb = try testutil.Sandbox.init(testing.allocator);
+    defer sb.deinit();
+    var bed = try kept_hooks.TestBed.init(arena, &sb, "");
+    defer bed.deinit();
+    try bed.createStore();
+    const c = try bed.clone("holt-test.invalid/acme/widget");
+    try bed.write(c, ".superpowers/plan.md", "plan");
+    try bed.keep(c, ".superpowers");
+    var repos: std.array_hash_map.String([]const u8) = .empty;
+    try repos.put(arena, "widget", "https://holt-test.invalid/acme/widget");
+    try testutil.writeMarker(arena, try bed.ws.projectsRoot(arena), "acme", "proj", repos, .empty);
+    bed.ws.cfg.kept_form = .copy;
+
+    const before = try testutil.runCmd(arena, command.run, bed.ws, &.{"proj"});
+    try testing.expect(std.mem.find(u8, before.out, "    kept: .superpowers (dir) [copy not synced]\n") != null);
+    _ = try testutil.runCmd(arena, @import("sync.zig").command.run, bed.ws, &.{});
+    const synced = try testutil.runCmd(arena, command.run, bed.ws, &.{"proj"});
+    try testing.expect(std.mem.find(u8, synced.out, "    kept: .superpowers (dir) [copy]\n") != null);
+
+    try bed.write(c, ".superpowers/plan.md", "edited");
+    const js = try testutil.runCmd(arena, command.run, bed.ws, &.{ "proj", "--json" });
+    const Kept = struct { rel: []const u8, kind: []const u8, state: []const u8 };
+    const Repo = struct { name: []const u8, identity: []const u8, clone_path: []const u8, state: []const u8, kept: []Kept };
+    const Obj = struct { org: []const u8, name: []const u8, content_path: []const u8, hub_path: []const u8, repos: []Repo };
+    const parsed = try json.parseInto(Obj, arena, js.out, .{});
+    try testing.expectEqualStrings("copy_not_synced", parsed.repos[0].kept[0].state);
+}
+
 test "run: kept paths are shown while a kept-file writer holds the clone's and the key's locks" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

@@ -4661,3 +4661,129 @@ test "copies: two copies pushing from one base end with the later delivery kept,
     const held = try aside.readManifest(a, ma.ctx.layout, item.entry.?);
     try testing.expect(held != null);
 }
+
+test "copies: a take names one file of a copied directory, settling it alone and leaving the other conflicts" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var sb = try testutil.Sandbox.init(testing.allocator);
+    defer sb.deinit();
+    var w = try World.init(a, &sb, 2);
+    const ma = w.m(0);
+    const mb = w.m(1);
+    mb.ctx.kept_form = .copy;
+
+    for ([_][]const u8{ "a.md", "b.md", "c.md", "d.md" }) |n| try ma.write(try a.print(".claude/{s}", .{n}), n);
+    _ = try ma.keep(".claude");
+    try w.deliver(0, 1);
+    _ = try mb.reconcile();
+
+    try ma.write(".claude/a.md", "a on a");
+    try mb.write(".claude/a.md", "a on b");
+    try ma.write(".claude/b.md", "b on a");
+    try std.Io.Dir.cwd().deleteFile(io(), try mb.path(".claude/b.md"));
+    try ma.write(".claude/c.md", "c on a");
+    try mb.write(".claude/c.md", "c on b");
+    try std.Io.Dir.cwd().deleteFile(io(), try ma.path(".claude/d.md"));
+    try mb.write(".claude/d.md", "d on b");
+    try w.deliver(0, 1);
+    const r = try mb.reconcile();
+    for ([_][]const u8{ "a.md", "b.md", "c.md", "d.md" }) |n| {
+        try testing.expectEqual(@import("copy.zig").Outcome.copy_conflict, (try copyMember(r, ".claude", n)).outcome);
+    }
+
+    const index = try store.loadIndex(a, mb.ctx.layout);
+    const ta = try ops.takeLocal(mb.ctx, &index, mb.clone, ".claude/a.md", .{});
+    try testing.expectEqualStrings("a.md", ta.member.?);
+    try testing.expect(!ta.removed);
+    try testing.expect(ta.kept_entry != null);
+    try testing.expect(ta.unsettled != null);
+    try testing.expectEqualStrings("a on b", try content.readSmall(a, try mb.keptPath(".claude/a.md")));
+    try testing.expectEqualStrings("c on b", try mb.read(".claude/c.md"));
+    try testing.expectEqualStrings("c on a", try content.readSmall(a, try mb.keptPath(".claude/c.md")));
+
+    const tb = try ops.takeKept(mb.ctx, &index, mb.clone, ".claude/b.md", .{});
+    try testing.expect(!tb.removed);
+    try testing.expectEqualStrings("b on a", try mb.read(".claude/b.md"));
+
+    const td = try ops.takeKept(mb.ctx, &index, mb.clone, ".claude/d.md", .{});
+    try testing.expect(td.removed);
+    try testing.expect(td.local_entry != null);
+    try testing.expectEqual(content.Entry.absent, try mb.entry(".claude/d.md"));
+
+    try testing.expectError(error.FileNotFound, ops.takeLocal(mb.ctx, &index, mb.clone, ".claude/none.md", .{}));
+    try testing.expectError(error.NotKept, ops.takeLocal(ma.ctx, &index, ma.clone, ".claude/a.md", .{}));
+
+    const tc = try ops.takeLocal(mb.ctx, &index, mb.clone, ".claude/c.md", .{});
+    try testing.expect(tc.unsettled == null);
+    const after = try mb.reconcile();
+    try testing.expectEqual(@as(usize, 0), after.unsettledCount());
+    _ = try expectItem(after, ".claude", .ok);
+    try w.deliver(1, 0);
+    try testing.expectEqualStrings("a on b", try ma.read(".claude/a.md"));
+    try testing.expectEqualStrings("c on b", try ma.read(".claude/c.md"));
+    try testing.expectEqual(@as(usize, 0), (try gitStatus(mb)).len);
+}
+
+test "copies: a take moves only the file it names, a refused take moves nothing, and a take refuses where sync would not exchange the directory" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var sb = try testutil.Sandbox.init(testing.allocator);
+    defer sb.deinit();
+    var w = try World.init(a, &sb, 2);
+    const ma = w.m(0);
+    const mb = w.m(1);
+    mb.ctx.kept_form = .copy;
+
+    try ma.write(".claude/a.md", "a");
+    try ma.write(".claude/e.md", "e");
+    try ma.write(".claude/sub/x.md", "x");
+    _ = try ma.keep(".claude");
+    try w.deliver(0, 1);
+    _ = try mb.reconcile();
+
+    try mb.write(".claude/e.md", "e edited on b");
+    const index = try store.loadIndex(a, mb.ctx.layout);
+    try testing.expectError(error.FileNotFound, ops.takeLocal(mb.ctx, &index, mb.clone, ".claude/typo.md", .{}));
+    try testing.expectError(error.NotExchanged, ops.takeLocal(mb.ctx, &index, mb.clone, ".claude/sub", .{}));
+    try testing.expectEqualStrings("e", try content.readSmall(a, try mb.keptPath(".claude/e.md")));
+
+    try ma.write(".claude/a.md", "a on a");
+    try mb.write(".claude/a.md", "a on b");
+    try w.deliver(0, 1);
+    _ = try ops.takeLocal(mb.ctx, &index, mb.clone, ".claude/a.md", .{});
+    try testing.expectEqualStrings("a on b", try content.readSmall(a, try mb.keptPath(".claude/a.md")));
+    try testing.expectEqualStrings("e", try content.readSmall(a, try mb.keptPath(".claude/e.md")));
+    try testing.expectEqual(@import("copy.zig").Outcome.copy_pushed, (try copyMember(try mb.reconcile(), ".claude", "e.md")).outcome);
+    try testing.expectEqualStrings("e edited on b", try content.readSmall(a, try mb.keptPath(".claude/e.md")));
+
+    try mb.write(".claude/e.md", "e again on b");
+    try mb.git(&sb, &.{ "add", "-f", ".claude" });
+    try testing.expectError(error.Tracked, ops.takeLocal(mb.ctx, &index, mb.clone, ".claude/e.md", .{}));
+    try testing.expectEqualStrings("e edited on b", try content.readSmall(a, try mb.keptPath(".claude/e.md")));
+}
+
+test "copies: a take goes ahead on a directory two machines kept with different content, as sync exchanges it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var sb = try testutil.Sandbox.init(testing.allocator);
+    defer sb.deinit();
+    var w = try World.init(a, &sb, 2);
+    const ma = w.m(0);
+    const mb = w.m(1);
+    mb.ctx.kept_form = .copy;
+
+    try ma.write(".claude/a.md", "a");
+    _ = try ma.keep(".claude");
+    try w.deliver(0, 1);
+    _ = try mb.reconcile();
+    try store.writeFact(a, mb.ctx.layout, key, "eeeeeeeeeeeeeeee", ".claude", .dir, &@as([64]u8, @splat('e')));
+
+    try mb.write(".claude/a.md", "a on b");
+    const index = try store.loadIndex(a, mb.ctx.layout);
+    const got = try ops.takeLocal(mb.ctx, &index, mb.clone, ".claude/a.md", .{});
+    try testing.expect(got.status == .taken);
+    try testing.expectEqualStrings("a on b", try content.readSmall(a, try mb.keptPath(".claude/a.md")));
+}

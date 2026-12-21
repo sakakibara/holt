@@ -671,6 +671,32 @@ test "run: bare restore links every clone's kept files and names each kept repo 
     try testing.expect(std.mem.find(u8, got.out, "acme/old") == null);
 }
 
+test "run: restore writes copies of kept paths held as copies and counts them" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sb = try testutil.Sandbox.init(testing.allocator);
+    defer sb.deinit();
+    var bed = try kept_test.TestBed.init(arena, &sb, "");
+    defer bed.deinit();
+    try bed.createStore();
+    const widget = try bed.clone("github.com/acme/widget");
+    try bed.write(widget, "notes.txt", "notes");
+    try bed.write(widget, ".claude/a.md", "a");
+    try bed.keep(widget, "notes.txt");
+    try bed.keep(widget, ".claude");
+    try bed.remove(widget, "notes.txt");
+    try std.Io.Dir.cwd().deleteTree(fsutil.io(), try std.Io.Dir.path.join(arena, &.{ widget, ".claude" }));
+    bed.ws.cfg.kept_form = .copy;
+
+    const got = try testutil.runCmd(arena, command.run, bed.ws, &.{});
+    try testing.expectEqual(@as(u8, 0), got.code);
+    try testing.expect(std.mem.find(u8, got.out, "copied 2 kept paths\n") != null);
+    try testing.expectEqual(kept.content.Entry.file, try kept.content.entryAt(try std.Io.Dir.path.join(arena, &.{ widget, "notes.txt" })));
+    try testing.expectEqual(kept.content.Entry.dir, try kept.content.entryAt(try std.Io.Dir.path.join(arena, &.{ widget, ".claude" })));
+    try testing.expectEqualStrings("a", try kept.content.readSmall(arena, try std.Io.Dir.path.join(arena, &.{ widget, ".claude", "a.md" })));
+}
+
 test "run: restore <project> links the kept files of its member clones, including ones already there" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

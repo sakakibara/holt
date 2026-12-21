@@ -484,6 +484,14 @@ const Renderer = struct {
         try r.hintLine(c, tree, qp, it);
     }
 
+    /// Whether a take can name the member `m` alone: a conflict between
+    /// two files. Otherwise the hint names the kept directory.
+    fn takesMember(m: kept.copied.Member) bool {
+        if (m.outcome != .copy_conflict) return false;
+        const d = m.detail orelse return true;
+        return !std.mem.eql(u8, d, kept.copied.fold_detail) and !std.mem.eql(u8, d, kept.copied.unlike_detail);
+    }
+
     /// The lines for a kept path held as a copy: the copy made or restored,
     /// then each file brought in, sent, or removed, then the hint when the
     /// copy is left unsettled.
@@ -519,7 +527,12 @@ const Renderer = struct {
         for (it.members) |m| {
             if (!m.unsettled or r.opts.actions_only) continue;
             named = true;
-            const h = try kept_hints.forItem(r.ctx, tree, r.resolved orelse c.key, r.layout().synced_root, it);
+            var mi = it;
+            mi.outcome = kept.reconcile.copyOutcome(m.outcome);
+            mi.detail = m.detail;
+            mi.entry = m.entry;
+            if (m.path.len != 0 and takesMember(m)) mi.rel = try a.print("{s}/{s}", .{ it.rel, m.path });
+            const h = try kept_hints.forItem(r.ctx, tree, r.resolved orelse c.key, r.layout().synced_root, mi);
             const what = if (m.detail) |d| try a.print("{s} ({s})", .{ @tagName(m.outcome), d }) else @tagName(m.outcome);
             try w.print("not synced: {s}: {s}", .{ try r.q(if (m.path.len == 0) p else try fsutil.joinSlashy(a, p, m.path)), what });
             if (try kept_hints.runText(a, h)) |run_text| try w.print(" - {s}", .{run_text});
